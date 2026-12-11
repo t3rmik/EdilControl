@@ -27,6 +27,10 @@ export const QUEUED_COMMANDS = {
     const data = await w.rpc("register_stock_operation", { p_operation: p });
     return { duplicate: obj(data).duplicate === true, data };
   },
+  assign_and_consume: async (w, p) => {
+    const data = await w.rpc("assign_and_consume", { p });
+    return { duplicate: obj(data).duplicate === true, data };
+  },
   register_stock_count: async (w, p) => {
     const data = await w.rpc("register_stock_count", { p_count: p });
     return { duplicate: obj(data).duplicate === true, data };

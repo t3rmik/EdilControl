@@ -14,9 +14,11 @@ import { Combobox } from "@/components/shared/combobox";
 import { consumptionSchema, type ConsumptionInput } from "@/lib/validation/schemas";
 import { registerConsumption } from "@/features/inventory/service";
 import { reportUnloadsOnDay, siteDeliveredBalance } from "@/features/reports/direct-unload-check";
-import { defaultWarehouse, movementEffects, selectableWarehouses, stockFromIndex, stockIndexOf } from "@/lib/domain/inventory";
+import { movementEffects, stockFromIndex, stockIndexOf } from "@/lib/domain/inventory";
+import { appStore } from "@/store/app-store";
 import { precisionHint, quantityError, quantityInputProps } from "@/lib/domain/quantity";
-import { useActions, useDb, useVisibleSiteIds } from "@/store/hooks";
+import { useActions, useCurrentUser, useDb, useVisibleSiteIds } from "@/store/hooks";
+import { availabilityOf } from "@/lib/domain/people";
 import { useOperationKey } from "@/hooks/use-operation-key";
 import { formatDate, formatQty } from "@/lib/utils/format";
 import { toISODate } from "@/lib/utils/dates";
@@ -56,9 +58,13 @@ export function ConsumptionDialog({
   const doneRef = useRef<HTMLHeadingElement>(null);
 
   const sites = db.sites.filter((s) => !s.deletedAt && (s.status === "attivo" || s.status === "in_ritardo" || s.status === "sospeso") && (siteIds === null || siteIds.has(s.id)));
-  // Solo magazzini permanenti attivi finché non ci sono le schermate per i temporanei.
-  const pickable = selectableWarehouses(db);
-  const mainWh = defaultWarehouse(db) ?? pickable[0];
+  // 0017: si consuma solo da un magazzino temporaneo ammesso per il cantiere (furgone, squadra, magazzino del
+  // cantiere), mai da un magazzino fisso. L'elenco viene dalle stesse regole del server.
+  const [allowedIds, setAllowedIds] = useState<string[]>([]);
+  const me = useCurrentUser();
+  const people = db.employees.filter((x) => availabilityOf(x) !== "non_attivo");
+  const pickable = allowedIds.map((id) => db.warehouses.find((w) => w.id === id)).filter((w): w is NonNullable<typeof w> => Boolean(w));
+  const mainWh = pickable[0] ?? { id: "" };
   const singleWarehouse = pickable.length === 1;
   const index = useMemo(() => stockIndexOf({ movements: db.movements, stockLevels: db.stockLevels }), [db.movements, db.stockLevels]);
   const initialSite = defaultSiteId && sites.some((s) => s.id === defaultSiteId) ? defaultSiteId : sites[0]?.id ?? "";
@@ -72,6 +78,22 @@ export function ConsumptionDialog({
   const productId = useWatch({ control, name: "productId" });
   const warehouseId = useWatch({ control, name: "warehouseId" });
   const siteId = useWatch({ control, name: "siteId" });
+  useEffect(() => {
+    if (!siteId) return;
+    let alive = true;
+    appStore
+      .materialSources(siteId, null, false)
+      .then((rows) => {
+        if (!alive) return;
+        const ids = [...new Set(rows.map((r) => r.warehouseId))];
+        setAllowedIds(ids);
+        if (ids.length && !ids.includes(getValues("warehouseId"))) form.setValue("warehouseId", ids[0]);
+      })
+      .catch(() => alive && setAllowedIds([]));
+    return () => {
+      alive = false;
+    };
+  }, [siteId, db.movements, getValues, form]);
   const quantity = useWatch({ control, name: "quantity" });
   const product = db.products.find((p) => p.id === productId);
   const unit = product ? UNIT[product.unit] : null;
@@ -316,6 +338,23 @@ export function ConsumptionDialog({
                       ))}
                     </div>
                   </div>
+                )}
+                {pickable.length === 0 && (
+                  <p role="status" className="text-sm text-muted-foreground">Nessun materiale affidato per questo cantiere: serve prima un affidamento al furgone, alla squadra o al magazzino del cantiere.</p>
+                )}
+                {me.role === "admin" && (
+                  <Field label="Usato da" required={!me.employeeId} hint="Chi ha usato il materiale: resta distinto da chi registra." htmlFor="cs-emp">
+                    <Controller
+                      control={control}
+                      name="employeeId"
+                      render={({ field }) => (
+                        <Select value={field.value ?? undefined} onValueChange={field.onChange}>
+                          <SelectTrigger id="cs-emp" className="w-full"><SelectValue placeholder="Scegli la persona" /></SelectTrigger>
+                          <SelectContent>{people.map((x) => <SelectItem key={x.id} value={x.id}>{x.firstName} {x.lastName}</SelectItem>)}</SelectContent>
+                        </Select>
+                      )}
+                    />
+                  </Field>
                 )}
                 <Field label="Nota (facoltativa)" hint="Es. per quale lavoro o in quale stanza." htmlFor="cs-note">
                   <Textarea id="cs-note" rows={2} {...register("note")} />

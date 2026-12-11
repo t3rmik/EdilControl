@@ -7,7 +7,8 @@ import { getStock, lowStockProducts } from "@/lib/domain/inventory";
 import { confirmWorkEntry, registerWork, requestWorkEntryCorrection, type WorkEntryInput } from "@/features/worker/service";
 import { approveRequest } from "@/features/procurement/requests";
 import { answerQuestion, detectIntent, suggestedQuestions, welcomeMessage, type AssistantAnswer } from "@/features/assistant/engine";
-import { EMP, SITE, USER, WH, p } from "@/lib/seed/ids";
+import { EMP, SITE, USER, p } from "@/lib/seed/ids";
+import { entrustToSite } from "./helpers/entrust";
 
 /**
  * Assistente digitale: motore deterministico in sola lettura.
@@ -197,13 +198,15 @@ describe("Assistente digitale (sola lettura)", () => {
 
   it("6. le registrazioni degli operai vengono conteggiate correttamente", () => {
     const activity = h.db.activities.find((a) => a.title === "Muratura nuove partizioni interne")!;
+    // 0018: il lavoro usa solo materiale affidato al cantiere (contesto «lavoro»).
+    const siteWh = entrustToSite(h, activity.siteId!, p(1), 10);
     const input = (key: string): WorkEntryInput => ({
       activityId: activity.id,
       progress: 70,
       hours: 4,
       description: "Posati blocchi",
       materials: [{ productId: p(1), quantity: 4 }],
-      warehouseId: WH.central,
+      warehouseId: siteWh,
       photos: [],
       notes: "",
       operationKey: key,

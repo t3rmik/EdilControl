@@ -12,7 +12,9 @@
     "typecheck": "next typegen && tsc --noEmit",
     "db:seed-sql": "tsx scripts/generate-seed-sql.ts",
     "db:verify": "tsx scripts/verify-sql.ts",
-    "db:types": "tsx scripts/generate-db-types.ts"
+    "db:types": "tsx scripts/generate-db-types.ts",
+    "db:verify:rollback": "tsx scripts/verify-rollback.ts",
+    "db:verify:concurrency": "tsx scripts/verify-concurrency.ts"
   },
   "dependencies": {
     "@hookform/resolvers": "^7.0.10",

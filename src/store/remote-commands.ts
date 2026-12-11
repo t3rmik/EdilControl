@@ -24,6 +24,9 @@ import { createProductCategory } from "@/features/inventory/categories";
 import { importInitialInventory, importPayload, type InitialInventoryResult } from "@/features/inventory/import-csv";
 import { receiveOrder } from "@/features/procurement/orders";
 import { deliverRequest } from "@/features/procurement/requests";
+import { assignAndConsume, type AssignConsumeResult } from "@/features/inventory/operations";
+import { regularizeReportReturn } from "@/features/reports/service";
+import type { AssignConsumeInput } from "@/lib/validation/schemas";
 import { saveReportDraft, submitReport } from "@/features/reports/service";
 import { MOVEMENT_TYPE, STOCK_OPERATION_KIND } from "@/config/labels";
 import { formatDate, formatQty } from "@/lib/utils/format";
@@ -221,7 +224,8 @@ export function dailyReportPayload(db: DemoDatabase, id: ID): Record<string, unk
       product_id: m.productId,
       quantity: m.quantity,
       source: m.source,
-      warehouse_id: m.source === "magazzino" ? orNull(m.warehouseId) : null,
+      warehouse_id: m.source === "magazzino" || m.source === "affidato" ? orNull(m.warehouseId) : null,
+      employee_id: m.source === "affidato" ? orNull(m.employeeId) : null,
     })),
   };
 }
@@ -444,8 +448,9 @@ const manualMovement = queued<{ values: ManualMovementInput; operationKey: strin
 });
 
 /** Consumo in cantiere: payload di `register_stock_movement` (modalità `consumo`). */
-export function consumptionPayload(v: { productId: ID; quantity: number; warehouseId: ID; siteId: ID; note: string }, operationKey: string): Record<string, unknown> {
+export function consumptionPayload(v: { productId: ID; quantity: number; warehouseId: ID; siteId: ID; note: string; employeeId?: ID | null }, operationKey: string): Record<string, unknown> {
   return {
+    ...(v.employeeId ? { employee_id: v.employeeId } : {}),
     mode: "consumo",
     type: "scarico_cantiere",
     product_id: v.productId,
@@ -541,6 +546,53 @@ const reportSubmit = queued<SubmitInput, { movements: number; corrections: numbe
   },
 });
 
+/** «Affida e consuma» (titolare): payload di `assign_and_consume` (chiave affcons:{uuid} aggiunta dal server). */
+export function assignConsumePayload(v: AssignConsumeInput, operationKey: string): Record<string, unknown> {
+  return {
+    operation_key: operationKey,
+    from_warehouse_id: v.fromWarehouseId,
+    to_warehouse_id: orNull(v.toWarehouseId),
+    site_id: v.siteId,
+    employee_id: v.employeeId,
+    reason: v.reason,
+    note: v.note,
+    document_ref: v.documentRef,
+    lines: v.lines.map((l) => ({ product_id: l.productId, quantity: l.quantity })),
+  };
+}
+
+const assignConsume = queued<{ values: AssignConsumeInput; operationKey: string }, AssignConsumeResult>("stock.assign_consume", ["stock_operations"], {
+  key: (input) => input.operationKey,
+  build: ({ input, before, clientRecordedAt }) => {
+    const v = input.values;
+    const lines = v.lines.length === 1 ? `${qtyOf(before, v.lines[0].productId, v.lines[0].quantity)} ${productName(before, v.lines[0].productId)}` : `${v.lines.length} articoli`;
+    return {
+      command: "assign_and_consume",
+      payload: withRecordedAt(assignConsumePayload(v, input.operationKey), clientRecordedAt),
+      summary: `Affida e consuma · ${lines} → ${siteName(before, v.siteId)}`,
+      area: "magazzino",
+      group: null,
+    };
+  },
+  value: ({ local }, res) => {
+    const d = (res?.data ?? null) as { affidamento?: { id: string; number: string }; consumo?: { id: string; number: string }; duplicate?: boolean } | null;
+    return d?.affidamento && d.consumo ? { affidamento: d.affidamento, consumo: d.consumo, duplicate: d.duplicate === true } : { ...local.value, duplicate: false };
+  },
+});
+
+/** «Regolarizza reso» (titolare): solo online, è una decisione dell'ufficio sul registro. */
+const returnRegularize: CommandFor<typeof regularizeReportReturn> = {
+  name: "reports.regularize_return",
+  reload: [...REPORT_TABLES],
+  async send(w, { input }) {
+    const r = (await w.rpc("regularize_report_return", {
+      p: { operation_key: input.operationKey, report_id: input.reportId, line_id: input.lineId, to_warehouse_id: input.toWarehouseId, quantity: input.quantity, reason: input.reason },
+    })) as { movement_id: string; quantity: number; duplicate: boolean } | null;
+    const value = { movementId: r?.movement_id ?? "", quantity: Number(r?.quantity) || input.quantity, duplicate: r?.duplicate === true };
+    return { value, duplicate: value.duplicate };
+  },
+};
+
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyAction = Action<any, any>;
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -565,6 +617,8 @@ export const REMOTE_COMMANDS: ReadonlyMap<AnyAction, AnyCommand> = new Map<AnyAc
   [deliverRequest, requestDeliver],
   [saveReportDraft, reportSave],
   [submitReport, reportSubmit],
+  [assignAndConsume, assignConsume],
+  [regularizeReportReturn, returnRegularize],
 ]);
 
 export function remoteCommandFor<I, T>(action: Action<I, T>): RemoteCommand<I, T> | null {

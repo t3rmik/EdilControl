@@ -140,7 +140,7 @@ export const COLUMNS: Record<ReadTable, string> = {
   daily_report_incidents: "report_id, occurred, description",
   daily_report_workers: "report_id, employee_id, hours",
   daily_report_works: "id, report_id, position, description, activity_id, quantity, unit",
-  daily_report_materials: "id, report_id, product_id, quantity, source, warehouse_id, movement_id",
+  daily_report_materials: "id, report_id, product_id, quantity, source, warehouse_id, movement_id, employee_id",
   site_issues:
     "id, site_id, title, description, severity, status, reported_by, report_id, created_at, resolved_at, resolved_by, resolution_note",
   photos: "id, site_id, report_id, issue_id, caption, file_name, size_bytes, width, height, uploaded_by, taken_at, created_at",
@@ -567,7 +567,7 @@ export function fromRows(rows: ReadRows, ctx: FromRowsContext): DemoDatabase {
       workers: (workers.get(r.id) ?? []).map((w) => ({ employeeId: w.employee_id, hours: Number(w.hours) })),
       works: (works.get(r.id) ?? []).map((w) => ({ id: w.id, description: w.description, activityId: w.activity_id, quantity: w.quantity === null ? null : Number(w.quantity), unit: w.unit })),
       materials: (materials.get(r.id) ?? []).map((m) => ({
-        id: m.id, productId: m.product_id, quantity: Number(m.quantity), source: m.source as DailyReport["materials"][number]["source"], warehouseId: m.warehouse_id, movementId: m.movement_id,
+        id: m.id, productId: m.product_id, quantity: Number(m.quantity), source: m.source as DailyReport["materials"][number]["source"], warehouseId: m.warehouse_id, movementId: m.movement_id, employeeId: (m as { employee_id?: string | null }).employee_id ?? null,
       })),
       problems: r.problems, delays: r.delays, incident: { occurred: inc?.occurred ?? false, description: inc?.description ?? "" }, notes: r.notes,
       photoIds: (photosByReport.get(r.id) ?? []).map((p) => p.id),

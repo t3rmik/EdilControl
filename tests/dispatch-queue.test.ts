@@ -8,14 +8,30 @@ import { Outbox } from "@/store/outbox/outbox";
 import type { DemoDatabase } from "@/types/domain";
 import type { ReportInput } from "@/lib/validation/schemas";
 import { FakeServer, freshIndexedDb } from "./helpers/outbox-fakes";
+import { entrustToSite } from "./helpers/entrust";
 
-const seed = createDemoDatabase(new Date("2026-12-10T08:00:00Z"));
-const admin = seed.users.find((u) => u.role === "admin")!;
-const mainWh = defaultWarehouse(seed)!;
-const index = stockIndexOf({ movements: seed.movements, stockLevels: seed.stockLevels });
-const product = seed.products.find((p) => p.active && p.unit === "sacchi" && stockFromIndex(index, p.id, mainWh.id) >= 4)!;
-const stock = stockFromIndex(index, product.id, mainWh.id);
-const site = seed.sites.find((s) => !s.deletedAt && s.status === "attivo")!;
+const NOW = new Date("2026-12-10T08:00:00Z");
+const base = createDemoDatabase(NOW);
+const admin = base.users.find((u) => u.role === "admin")!;
+const centralWh = defaultWarehouse(base)!;
+const baseIndex = stockIndexOf({ movements: base.movements, stockLevels: base.stockLevels });
+const product = base.products.find((p) => p.active && p.unit === "sacchi" && stockFromIndex(baseIndex, p.id, centralWh.id) >= 4)!;
+const site = base.sites.find((s) => !s.deletedAt && s.status === "attivo")!;
+// 0017: si consuma solo dal materiale affidato. Il seed del test affida 4 unità al magazzino del cantiere.
+const seed = (() => {
+  const box = { db: base };
+  let n = 0;
+  const run: Parameters<typeof entrustToSite>[0]["run"] = (action, input, userId) => {
+    const res = action(box.db, input, { user: box.db.users.find((u) => u.id === (userId ?? admin.id))!, now: NOW, newId: () => `seed-${++n}` });
+    if (res.ok) box.db = res.db;
+    return res;
+  };
+  entrustToSite({ get db() { return box.db; }, run }, site.id, product.id, 4);
+  return box.db;
+})();
+const mainWh = seed.warehouses.find((w) => w.kind === "cantiere" && w.siteId === site.id && w.active)!;
+const stock = stockFromIndex(stockIndexOf({ movements: seed.movements, stockLevels: seed.stockLevels }), product.id, mainWh.id);
+const user = seed.employees.find((e) => e.status === "attivo" && e.siteId === site.id)!;
 let k = 0;
 const opKey = () => `10000000-0000-4000-8000-${String(++k).padStart(12, "0")}`;
 
@@ -41,7 +57,7 @@ function setup() {
 }
 
 const consumption = (quantity: number) => ({
-  values: { siteId: site.id, warehouseId: mainWh.id, productId: product.id, quantity, note: "" },
+  values: { siteId: site.id, warehouseId: mainWh.id, productId: product.id, quantity, note: "", employeeId: user.id },
   operationKey: opKey(),
 });
 

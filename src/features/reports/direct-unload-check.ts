@@ -58,7 +58,7 @@ export function directUnloadOverlaps(db: Pick<DemoDatabase, "movements">, input:
 
   for (const line of input.materials) {
     // Le righe già scaricate dal rapportino hanno prodotto e provenienza bloccati: nessun avviso.
-    if (line.source !== "magazzino" || line.movementId || !line.productId) continue;
+    if ((line.source !== "magazzino" && line.source !== "affidato") || line.movementId || !line.productId) continue;
     const hit = byProduct.get(line.productId);
     if (hit) result.set(line.id, hit);
   }
@@ -130,7 +130,7 @@ export function deliveredNotDeclaredForLines(
   if (!input.siteId) return result;
   const cache = new Map<ID, SiteDeliveredBalance>();
   for (const line of input.materials) {
-    if (line.source !== "magazzino" || line.movementId || !line.productId) continue;
+    if ((line.source !== "magazzino" && line.source !== "affidato") || line.movementId || !line.productId) continue;
     let balance = cache.get(line.productId);
     if (!balance) {
       const onSite = input.materials
@@ -160,7 +160,7 @@ export function reportUnloadsOnDay(db: Pick<DemoDatabase, "dailyReports">, siteI
   const reports: string[] = [];
   for (const r of db.dailyReports) {
     if (r.siteId !== siteId || r.date !== date) continue;
-    const lines = r.materials.filter((l) => l.source === "magazzino" && l.productId === productId);
+    const lines = r.materials.filter((l) => (l.source === "magazzino" || l.source === "affidato") && l.productId === productId);
     if (!lines.length) continue;
     quantity += lines.reduce((s, l) => s + l.quantity, 0);
     reports.push(r.number);

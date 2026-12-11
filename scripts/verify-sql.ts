@@ -6,6 +6,10 @@
  *
  * Uso:  npm run db:verify
  *
+ * Controprova (pacchetto 7): EDIL_SKIP_MIGRATIONS=20261210000017 salta le migrazioni
+ * indicate (prefissi separati da virgola); EDIL_VERIFY_ONLY=consumiAffidati esegue
+ * solo quella sezione (dopo migrazioni, seed e collegamento degli account).
+ *
  * Limiti: PGlite non è Supabase. Lo stub di `auth.uid()` legge
  * `request.jwt.claim.sub`; Storage, PostgREST e Auth reali non sono coinvolti.
  */
@@ -18,6 +22,8 @@ import {
   migrationFiles,
   readMigration,
 } from "./lib/pglite-supabase";
+import { canConsumeFrom, type ConsumeContext } from "../src/lib/domain/allowed-sources";
+import type { AppRole } from "../src/types/domain";
 
 const root = process.cwd();
 
@@ -48,7 +54,13 @@ async function main() {
   const db = await createSupabaseLikeDb();
   await db.exec(SUPABASE_DEFAULT_GRANTS);
 
+  const skip = (process.env.EDIL_SKIP_MIGRATIONS ?? "").split(",").map((x) => x.trim()).filter(Boolean);
+  const only = process.env.EDIL_VERIFY_ONLY ?? "";
   for (const f of migrationFiles()) {
+    if (skip.some((x) => f.startsWith(x))) {
+      console.log(`  · migrazione ${f} SALTATA (EDIL_SKIP_MIGRATIONS, controprova)`);
+      continue;
+    }
     try {
       await db.exec(readMigration(f));
       check(`migrazione ${f}`, true);
@@ -108,6 +120,17 @@ async function main() {
     await db.query("update profiles set user_id = $1 where id = $2", [u.auth, u.profile]);
   }
 
+  if (only) {
+    const sections: Record<string, (c: Pick<Ctx, "db" | "one" | "as" | "fails">) => Promise<void>> = { consumiAffidati: consumiAffidatiChecks, lavoriOperai: lavoriOperaiChecks };
+    if (!sections[only]) throw new Error(`EDIL_VERIFY_ONLY: sezione sconosciuta ${only}`);
+    await sections[only]({ db, one, as, fails });
+    await db.exec("reset role");
+    await db.close();
+    console.log(`\n${passed} controlli superati, ${failed} falliti (solo la sezione ${only})`);
+    if (failed > 0) process.exit(1);
+    return;
+  }
+
   // --- Capocantiere ---------------------------------------------------------------
   console.log("\nCapocantiere (Luca Moretti)");
   await as("luca");
@@ -128,7 +151,13 @@ async function main() {
       [ORG, SITE_CONDOMINIO, USERS.luca.profile])) !== null,
   );
 
-  const before = await (async () => { await as(null); await db.exec("reset role"); return stockCem(); })();
+  // 0017: il rapportino consuma solo materiale affidato. Il magazzino del cantiere Villa
+  // riceve un affidamento di prova (superuser, senza testata: nessun numero MOV consumato).
+  await db.exec("reset role");
+  const villaWh = await siteWarehouseOf(db, SITE_VILLA);
+  await seedTemp(db, villaWh, "CEM-001", 20);
+  const centralBefore = await stockCem();
+  const before = await stockOf(db, villaWh, "CEM-001");
   await as("luca");
   const rep = await one<{ id: string; number: string }>(
     `insert into daily_reports (organization_id, site_id, date, author_id, weather) values ($1, $2, current_date, $3, 'sereno') returning id, number`,
@@ -136,18 +165,22 @@ async function main() {
   check("crea bozza con numerazione automatica", /^RAP-\d{4}-\d{3}$/.test(rep!.number), rep!.number);
   await db.query(`insert into daily_report_workers (report_id, employee_id, organization_id, hours) values ($1, 'de000000-0002-4000-8000-000000000003', $2, 8)`, [rep!.id, ORG]);
   await db.query(`insert into daily_report_works (report_id, organization_id, description) values ($1, $2, 'Getto massetto bagno')`, [rep!.id, ORG]);
-  await db.query(`insert into daily_report_materials (report_id, organization_id, product_id, quantity, source, warehouse_id)
-                  select $1, $2, id, 5, 'magazzino', $3 from products where sku = 'CEM-001'`, [rep!.id, ORG, WH_CENTRAL]);
+  await db.query(`insert into daily_report_materials (report_id, organization_id, product_id, quantity, source, warehouse_id, employee_id)
+                  select $1, $2, id, 5, 'affidato', $3, $4 from products where sku = 'CEM-001'`, [rep!.id, ORG, villaWh, EMP_GIUSEPPE]);
   const created = await one<{ n: number }>("select public.submit_daily_report($1) as n", [rep!.id]);
-  check("invio rapportino: 1 scarico creato", created!.n === 1, String(created!.n));
+  check("invio rapportino: 1 scarico creato (materiale affidato al cantiere)", created!.n === 1, String(created!.n));
   check("secondo invio rifiutato", (await fails("select public.submit_daily_report($1)", [rep!.id])) !== null);
   await db.exec("reset role");
-  const after = await stockCem();
-  check("consumo 5 sacchi → giacenza -5 esatti", before - after === 5, `${before} → ${after}`);
+  const after = await stockOf(db, villaWh, "CEM-001");
+  check("consumo 5 sacchi → giacenza del magazzino di cantiere -5 esatti, Centrale invariato",
+    before - after === 5 && (await stockCem()) === centralBefore, `${before} → ${after}`);
   await as("luca");
   const over = await fails(`select public.register_stock_movement(jsonb_build_object('product_id', id, 'quantity', 100000, 'type', 'scarico_cantiere',
-                                   'from_warehouse_id', $1::text, 'site_id', $2::text, 'operation_key', $3::text)) from products where sku = 'CEM-001'`, [WH_CENTRAL, SITE_VILLA, randomUUID()]);
+                                   'from_warehouse_id', $1::text, 'site_id', $2::text, 'operation_key', $3::text)) from products where sku = 'CEM-001'`, [villaWh, SITE_VILLA, randomUUID()]);
   check("scarico oltre giacenza bloccato (EC_GIACENZA)", over !== null && /^EC_GIACENZA: giacenza insufficiente/.test(over), over ?? "nessun errore");
+  const fromFixed = await fails(`select public.register_stock_movement(jsonb_build_object('product_id', id, 'quantity', 1, 'type', 'scarico_cantiere',
+                                   'from_warehouse_id', $1::text, 'site_id', $2::text, 'operation_key', $3::text)) from products where sku = 'CEM-001'`, [WH_CENTRAL, SITE_VILLA, randomUUID()]);
+  check("0017: scarico dal magazzino fisso verso il cantiere rifiutato (EC_DATI)", fromFixed !== null && /^EC_DATI: lo scarico verso un cantiere/.test(fromFixed), fromFixed ?? "nessun errore");
   check(
     "materiale già scaricato non modificabile",
     (await one<{ n: number }>(`with u as (update daily_report_materials set quantity = 1 where report_id = $1 returning 1) select count(*)::int as n from u`, [rep!.id]))!.n === 0,
@@ -242,11 +275,44 @@ async function main() {
   await lowStockChecks({ db, one, as, fails });
   await importChecks({ db, one, as, fails });
   await temporaryChecks({ db, one, as, fails });
+  await consumiAffidatiChecks({ db, one, as, fails });
+  await lavoriOperaiChecks({ db, one, as, fails });
 
   await db.exec("reset role");
   await db.close();
   console.log(`\n${passed} controlli superati, ${failed} falliti`);
   if (failed > 0) process.exit(1);
+}
+
+// -----------------------------------------------------------------------------
+// Aiuti per il materiale affidato (0017)
+// -----------------------------------------------------------------------------
+type Db = Awaited<ReturnType<typeof createSupabaseLikeDb>>;
+/** Magazzino del cantiere (creato dal server se manca), come superuser. */
+async function siteWarehouseOf(db: Db, site: string) {
+  await db.exec("reset role");
+  return (await db.query<{ id: string }>("select public._site_warehouse($1, $2)::text as id", [ORG, site])).rows[0].id;
+}
+/** Affidamento di prova dal Centrale (superuser, senza testata: nessun numero MOV consumato). */
+async function seedTemp(db: Db, to: string, sku: string, qty: number) {
+  await db.exec("reset role");
+  await db.query("select set_config('request.jwt.claim.sub', '', false)");
+  await db.query(
+    `select public._post_movement($1, jsonb_build_object('product_id', p.id::text, 'quantity', $2::numeric, 'type', 'affidamento',
+       'from_warehouse_id', $3::text, 'to_warehouse_id', w.id::text, 'site_id', w.site_id::text,
+       'employee_id', w.responsible_employee_id::text, 'source_type', 'manuale', 'reason', 'Affidamento di prova',
+       'operation_key', 'verifica:affida:' || gen_random_uuid()::text))
+     from products p, warehouses w where p.organization_id = $1 and p.sku = $4 and w.id = $5::uuid`,
+    [ORG, qty, WH_CENTRAL, sku, to]);
+}
+/** Giacenza di un articolo (per codice) in un magazzino, dal registro. */
+async function stockOf(db: Db, wh: string, sku: string) {
+  await db.exec("reset role");
+  const r = await db.query<{ q: string }>(
+    `select (coalesce(sum(case when m.to_warehouse_id = $1 then m.quantity end), 0)
+           - coalesce(sum(case when m.from_warehouse_id = $1 then m.quantity end), 0))::text as q
+       from stock_movements m join products p on p.id = m.product_id where p.organization_id = $3 and p.sku = $2`, [wh, sku, ORG]);
+  return Number(r.rows[0].q);
 }
 
 // =============================================================================
@@ -598,7 +664,8 @@ async function ledgerChecks({ db, one, as, fails, requestId, itemId, deliveryKey
   const writers = (await db.query<{ proname: string; first: string }>(
     `select p.proname, coalesce(substring(lower(p.prosrc) from '\\mbegin\\M\\s+([^;]*);'), '') as first
      from pg_proc p where p.pronamespace = 'public'::regnamespace and p.prosrc ~ '_post_movement\\(' and p.proname <> '_post_movement'`)).rows;
-  const expectedWriters = ["deliver_material_request", "receive_purchase_order", "register_stock_movement", "register_stock_operation", "submit_daily_report"];
+  const expectedWriters = ["assign_and_consume", "deliver_material_request", "receive_purchase_order", "regularize_report_return",
+    "register_stock_movement", "register_stock_operation", "submit_daily_report"];
   check("ogni RPC che scrive movimenti prende il lock dell'organizzazione come PRIMA istruzione",
     expectedWriters.every((n) => writers.some((w) => w.proname === n)) && writers.every((w) => w.first.startsWith("perform pg_advisory_xact_lock(hashtext('mov:'")),
     writers.map((w) => `${w.proname}: ${w.first.slice(0, 40)}`).join("; "));
@@ -837,14 +904,15 @@ async function ledgerChecks({ db, one, as, fails, requestId, itemId, deliveryKey
 
   // --- Rapportini: bozza con movimenti non cancellabile ------------------------------------
   console.log("\nRapportini con movimenti");
+  const villaWhL = await siteWarehouseOf(db, SITE_VILLA);
   await as("luca");
   const draftWithMov = (await one<{ id: string }>(
     "insert into daily_reports (organization_id, site_id, date, author_id, weather) values ($1, $2, current_date, $3, 'sereno') returning id",
     [ORG, SITE_VILLA, USERS.luca.profile]))!.id;
   await db.query("insert into daily_report_workers (report_id, employee_id, organization_id, hours) values ($1, $2, $3, 8)", [draftWithMov, EMP_GIUSEPPE, ORG]);
   await db.query("insert into daily_report_works (report_id, organization_id, description) values ($1, $2, 'Posa')", [draftWithMov, ORG]);
-  await db.query("insert into daily_report_materials (report_id, organization_id, product_id, quantity, source, warehouse_id) values ($1, $2, $3, 1, 'magazzino', $4)",
-    [draftWithMov, ORG, productCem, WH_CENTRAL]);
+  await db.query("insert into daily_report_materials (report_id, organization_id, product_id, quantity, source, warehouse_id, employee_id) values ($1, $2, $3, 1, 'affidato', $4, $5)",
+    [draftWithMov, ORG, productCem, villaWhL, EMP_GIUSEPPE]);
   await one("select public.submit_daily_report($1)", [draftWithMov]);
   await as("admin");
   await one("select public.review_daily_report($1, 'respingi', 'Da correggere (verifica)')", [draftWithMov]);
@@ -915,10 +983,16 @@ async function saveReportChecks({ db, one, as, fails }: Pick<Ctx, "db" | "one" |
   const activity = await one<{ id: string }>("select id from activities where site_id = $1 limit 1", [lucaSite]);
   const otherActivity = await one<{ id: string }>("select id from activities where site_id <> $1 limit 1", [lucaSite]);
 
+  // 0017: il materiale scaricato arriva dal magazzino del cantiere (affidamento di prova).
+  const lucaSiteWh = await siteWarehouseOf(db, lucaSite);
+  await seedTemp(db, lucaSiteWh, "CEM-001", 10);
+  const otherProduct = (await one<{ id: string }>("select id from products where organization_id = $1 and sku <> 'CEM-001' and active order by sku limit 1", [ORG]))!.id;
+
   const reportId = randomUUID();
   const workId = randomUUID();
   const matMag = randomUUID();
   const matCant = randomUUID();
+  const matAff = randomUUID();
   const base = {
     id: reportId, site_id: lucaSite, date: "2026-12-01", weather: "sereno", temperature: "7.5",
     problems: "", delays: "", notes: "Verifica 0008", incident: { occurred: false, description: "" },
@@ -983,26 +1057,55 @@ async function saveReportChecks({ db, one, as, fails }: Pick<Ctx, "db" | "one" |
   await db.exec("set role anon");
   check("anon: non esegue save_daily_report", (await saveFails(base)) !== null);
 
-  // Invio: scarica la riga «magazzino»; poi il rapportino non si modifica più.
+  // 0017: una bozza con una riga «magazzino» (prelievo diretto dal fisso, versione precedente) si
+  // salva senza perdere dati; l'errore compare solo all'invio, con un messaggio comprensibile.
+  await as("luca");
+  const magSubmit = await fails("select public.submit_daily_report($1)", [reportId]);
+  const magKept = await one<{ status: string; source: string; q: string; wh: string; mov: string | null }>(
+    `select r.status, m.source, m.quantity::text as q, m.warehouse_id::text as wh, m.movement_id::text as mov
+       from daily_reports r join daily_report_materials m on m.report_id = r.id where r.id = $1 and m.id = $2`, [reportId, matMag]);
+  check("0017: bozza con riga «magazzino» salvata senza errori e senza perdere dati",
+    magKept?.status === "bozza" && magKept.source === "magazzino" && Number(magKept.q) === 3 && magKept.wh === WH_CENTRAL && magKept.mov === null,
+    JSON.stringify(magKept));
+  check("0017: invio con riga «magazzino» rifiutato (EC_DATI «sostituisci con materiale affidato»), nulla scaricato",
+    code(magSubmit) === "EC_DATI" && /Sostituisci la riga con materiale affidato/.test(magSubmit ?? "")
+      && (await count("select 1 from stock_movements where source_type = 'rapportino' and source_id = $1", [reportId])) === 0,
+    magSubmit ?? "nessun errore");
+  const withAff = { ...edited, materials: [{ id: matAff, product_id: productCem, quantity: "3", source: "affidato", warehouse_id: lucaSiteWh, employee_id: EMP_GIUSEPPE }] };
+  await save(withAff);
+
+  // Invio: scarica la riga «affidato»; poi il rapportino non si modifica più.
   await as("luca");
   await one("select public.submit_daily_report($1)", [reportId]);
   const posted = await one<{ status: string; mov: string | null }>(
-    "select r.status, m.movement_id as mov from daily_reports r join daily_report_materials m on m.report_id = r.id where r.id = $1 and m.id = $2", [reportId, matMag]);
+    "select r.status, m.movement_id as mov from daily_reports r join daily_report_materials m on m.report_id = r.id where r.id = $1 and m.id = $2", [reportId, matAff]);
   check("submit_daily_report dopo il salvataggio: inviato e materiale scaricato", posted?.status !== "bozza" && posted?.mov != null, JSON.stringify(posted));
-  check("rapportino già inviato: EC_STATO", code(await saveFails(edited)) === "EC_STATO");
+  check("rapportino già inviato: EC_STATO", code(await saveFails(withAff)) === "EC_STATO");
 
   // Respinto: si riapre e si salva; le righe già scaricate restano come sono.
   await as("admin");
   await one("select public.review_daily_report($1, 'respingi', 'Verifica 0008')", [reportId]);
   await as("luca");
-  const reopened = await save({ ...edited, notes: "Corretto" });
+  const reopened = await save({ ...withAff, notes: "Corretto" });
   const st = (await one<{ status: string }>("select status from daily_reports where id = $1", [reportId]))!.status;
   check("respinto: il salvataggio lo riapre come bozza", !reopened.created && st === "bozza", st);
-  check("riga già scaricata modificata: EC_STATO",
-    code(await saveFails({ ...edited, materials: [{ ...edited.materials[0], quantity: "5" }] })) === "EC_STATO");
-  check("riga già scaricata rimossa: EC_STATO", code(await saveFails({ ...edited, materials: [] })) === "EC_STATO");
+  // 0017: di una riga già scaricata si cambia solo la quantità (o si toglie); articolo,
+  // origine, magazzino e persona restano quelli dello scarico (EC_STATO).
+  const postedLine = withAff.materials[0];
+  check("riga già scaricata: cambio di articolo, magazzino, origine o persona → EC_STATO",
+    code(await saveFails({ ...withAff, materials: [{ ...postedLine, product_id: otherProduct }] })) === "EC_STATO"
+    && code(await saveFails({ ...withAff, materials: [{ ...postedLine, warehouse_id: WH_FURGONE }] })) === "EC_STATO"
+    && code(await saveFails({ ...withAff, materials: [{ ...postedLine, source: "magazzino", warehouse_id: WH_CENTRAL, employee_id: null }] })) === "EC_STATO"
+    && code(await saveFails({ ...withAff, workers: [...withAff.workers], materials: [{ ...postedLine, employee_id: EMP_ANDREA }] })) === "EC_STATO");
   const movs = await count("select 1 from daily_report_materials where report_id = $1 and movement_id is not null", [reportId]);
   check("righe scaricate intatte dopo i rifiuti", movs === 1, String(movs));
+  const qtyOk = await saveFails({ ...withAff, materials: [{ ...postedLine, quantity: "2" }] });
+  const qtyNow = (await one<{ q: string }>("select quantity::text as q from daily_report_materials where id = $1", [matAff]))?.q;
+  check("0017: riga già scaricata, quantità cambiata in bozza (la differenza la registra l'invio)", qtyOk === null && Number(qtyNow) === 2, `${qtyOk} | ${qtyNow}`);
+  const removeOk = await saveFails({ ...withAff, materials: [] });
+  check("0017: riga già scaricata tolta dalla bozza (all'invio diventa un reso)",
+    removeOk === null && (await count("select 1 from daily_report_materials where id = $1", [matAff])) === 0, removeOk ?? "");
+  await save({ ...withAff, notes: "Corretto" });
   await db.exec("reset role");
   const audit = await count("select 1 from audit_logs where entity_id = $1 and action like 'rapportino.%'", [reportId]);
   check("audit di creazione, modifiche e riapertura", audit >= 4, String(audit));
@@ -1581,12 +1684,14 @@ async function submitOnceChecks({ db, one, as, fails }: Pick<Ctx, "db" | "one" |
   const productCem = (await one<{ id: string }>("select id from products where sku = 'CEM-001'"))!.id;
   const lucaEmp = (await one<{ id: string }>("select employee_id as id from profiles where id = $1", [USERS.luca.profile]))!.id;
   const lucaSite = (await one<{ id: string }>("select id from sites where foreman_id = $1 and deleted_at is null order by id limit 1", [lucaEmp]))!.id;
+  const lucaSiteWh = await siteWarehouseOf(db, lucaSite); // 0017: consumo dal materiale affidato al cantiere
+  await seedTemp(db, lucaSiteWh, "CEM-001", 4);
   const draft = (id: string) => ({
     id, site_id: lucaSite, date: "2026-12-02", weather: "sereno", temperature: "6", problems: "", delays: "", notes: "Verifica 0012",
     incident: { occurred: false, description: "" },
     workers: [{ employee_id: EMP_GIUSEPPE, hours: "8" }],
     works: [{ id: randomUUID(), description: "Massetto", activity_id: null, quantity: "1", unit: "m²" }],
-    materials: [{ id: randomUUID(), product_id: productCem, quantity: "1", source: "magazzino", warehouse_id: WH_CENTRAL }],
+    materials: [{ id: randomUUID(), product_id: productCem, quantity: "1", source: "affidato", warehouse_id: lucaSiteWh, employee_id: EMP_GIUSEPPE }],
   });
   const reportA = randomUUID();
   const reportB = randomUUID();
@@ -1978,4 +2083,1044 @@ async function temporaryChecks({ db, one, as, fails }: Pick<Ctx, "db" | "one" | 
       (await count("select 1 from warehouses where site_id = $1 and kind = 'cantiere'", [freeSite.id])) === 1 && whs[0].id === whs[1].id);
   }
   await db.exec("reset role");
+}
+
+// =============================================================================
+// Pacchetto 7a (migrazione 0017): consumi solo da materiale affidato
+// =============================================================================
+const EMP_FRANCESCO = "de000000-0002-4000-8000-000000000007";
+
+async function consumiAffidatiChecks({ db, one, as, fails }: Pick<Ctx, "db" | "one" | "as" | "fails">) {
+  console.log("\nConsumi solo da materiale affidato (0017)");
+  const code = (msg: string | null) => (msg === null ? "nessun errore" : (/(EC_[A-Z]+)/.exec(msg)?.[1] ?? msg));
+  const count = async (sql: string, params: unknown[] = []) => (await one<{ n: number }>(`select count(*)::int as n from (${sql}) q`, params))!.n;
+  /** Ogni controllo isolato: senza la 0017 (controprova) fallisce il controllo, non la verifica intera. */
+  const safe = async (name: string, fn: () => Promise<[boolean, string?]>) => {
+    try {
+      const [ok, detail] = await fn();
+      check(name, ok, detail ?? "");
+    } catch (e) {
+      check(name, false, (e as Error).message);
+    }
+  };
+  const save = async (p: Record<string, unknown>) => one("select public.save_daily_report($1::jsonb) as r", [JSON.stringify(p)]);
+  const saveFails = (p: Record<string, unknown>) => fails("select public.save_daily_report($1::jsonb)", [JSON.stringify(p)]);
+  const submit = async (r: string) => Number((await one<{ n: number }>("select public.submit_daily_report($1) as n", [r]))!.n);
+  const reject = async (r: string) => {
+    await as("admin");
+    await one("select public.review_daily_report($1, 'respingi', 'Verifica 0017')", [r]);
+    await as("luca");
+    await one("select public.reopen_daily_report($1)", [r]);
+  };
+  // Letture di controllo come superuser (la visibilità per ruolo ha i suoi controlli).
+  const moves = async (r: string) => { await db.exec("reset role"); return movesRaw(r); };
+  const movesRaw = async (r: string) => (await db.query<{ key: string; type: string; q: string; from_wh: string | null; to_wh: string | null; emp: string | null; usr: string | null }>(
+    `select operation_key as key, type, quantity::text as q, from_warehouse_id::text as from_wh, to_warehouse_id::text as to_wh,
+            employee_id::text as emp, user_id::text as usr
+       from stock_movements where source_type = 'rapportino' and source_id = $1 order by seq`, [r])).rows;
+  const sources = async (site: string, report: string | null = null) =>
+    (await db.query<{ warehouse_id: string; product_id: string; available: string }>(
+      "select warehouse_id::text, product_id::text, available::text from public.report_material_sources($1, $2)", [site, report])).rows;
+  const rsm = (m: Record<string, unknown>) => fails("select public.register_stock_movement($1::jsonb)", [JSON.stringify(m)]);
+  const rso = (o: Record<string, unknown>) => fails("select public.register_stock_operation($1::jsonb)", [JSON.stringify(o)]);
+  const aac = (o: Record<string, unknown>) => fails("select public.assign_and_consume($1::jsonb)", [JSON.stringify(o)]);
+  const reg = (o: Record<string, unknown>) => fails("select public.regularize_report_return($1::jsonb)", [JSON.stringify(o)]);
+  const regRun = async (o: Record<string, unknown>) =>
+    (await one<{ r: { movement_id: string; quantity: number; duplicate: boolean } }>("select public.regularize_report_return($1::jsonb) as r", [JSON.stringify(o)]))!.r;
+
+  // --- Dati di prova (inventati) ----------------------------------------------------------
+  await db.exec("reset role");
+  const productCem = (await one<{ id: string }>("select id from products where organization_id = $1 and sku = 'CEM-001'", [ORG]))!.id;
+  const otherProduct = (await one<{ id: string }>(
+    `select m.product_id as id from stock_movements m join products p on p.id = m.product_id
+      where m.organization_id = $1 and (m.to_warehouse_id = $2 or m.from_warehouse_id = $2) and p.sku <> 'CEM-001' and p.active and p.unit in ('pz','sacchi','conf')
+      group by m.product_id having sum(case when m.to_warehouse_id = $2 then m.quantity else -m.quantity end) >= 10 order by 1 limit 1`, [ORG, WH_CENTRAL]))!.id;
+  const villaWh = await siteWarehouseOf(db, SITE_VILLA);
+  await as("admin");
+  const mkSquad = async (code: string, name: string, resp: string) =>
+    (await one<{ id: string }>("select public.create_warehouse($1::jsonb)::text as id", [JSON.stringify({ name, code, kind: "squadra", responsible_employee_id: resp })]))!.id;
+  let sqDav = "", sqPao = "", sqClose = "";
+  try {
+    sqDav = await mkSquad("SQ-V17-DAV", "Squadra Davide (verifica 0017)", EMP_DAVIDE);
+    sqPao = await mkSquad("SQ-V17-PAO", "Squadra Paolo (verifica 0017)", EMP_PAOLO);
+    sqClose = await mkSquad("SQ-V17-CHI", "Squadra da chiudere (verifica 0017)", EMP_GIUSEPPE);
+  } catch (e) {
+    check("magazzini temporanei di prova creati", false, (e as Error).message);
+    return;
+  }
+  for (const [wh, q] of [[sqDav, 20], [sqPao, 10], [sqClose, 3], [villaWh, 10]] as const) await seedTemp(db, wh, "CEM-001", q);
+  await seedTemp(db, sqDav, (await one<{ sku: string }>("select sku from products where id = $1", [otherProduct]))!.sku, 5);
+  // Persone inventate per le prove negative: una non attiva e una di un'altra organizzazione.
+  const inactiveEmp = randomUUID();
+  const foreignEmp = randomUUID();
+  await db.query("insert into employees (id, organization_id, first_name, last_name, job_title, status) values ($1, $2, 'Verifica', 'Inattivo', 'Operaio', 'non_attivo')", [inactiveEmp, ORG]);
+  await db.query("insert into organizations (id, name) values ($1, 'Altra impresa (test)') on conflict (id) do nothing", [ORG_B]);
+  await db.query("insert into employees (id, organization_id, first_name, last_name, job_title, status) values ($1, $2, 'Verifica', 'Esterno', 'Operaio', 'attivo')", [foreignEmp, ORG_B]);
+
+  // --- Magazzini ammessi (report_material_sources) ------------------------------------------
+  console.log("\n  Magazzini ammessi per contesto");
+  await safe("capocantiere, contesto consumo: magazzino del cantiere e squadra di un assegnato sì; squadra di un altro cantiere, fissi no", async () => {
+    await as("luca");
+    const w = new Set((await sources(SITE_VILLA)).map((r) => r.warehouse_id));
+    return [w.has(villaWh) && w.has(sqDav) && !w.has(sqPao) && !w.has(WH_CENTRAL) && !w.has(WH_DEPOSITO), [...w].join(", ")];
+  });
+  await safe("capocantiere: cantiere non suo → EC_PERMESSO", async () => {
+    await as("luca");
+    const e = await fails("select * from public.report_material_sources($1)", [SITE_CONDOMINIO]);
+    return [code(e) === "EC_PERMESSO", e ?? "nessun errore"];
+  });
+  await safe("operaio: solo i suoi temporanei e il magazzino del suo cantiere (non la squadra di un collega)", async () => {
+    await as("giuseppe");
+    const w = new Set((await sources(SITE_VILLA)).map((r) => r.warehouse_id));
+    return [w.has(villaWh) && w.has(sqClose) && !w.has(sqDav) && !w.has(sqPao) && !w.has(WH_CENTRAL), [...w].join(", ")];
+  });
+  await safe("altro capocantiere: la squadra di un assegnato al suo cantiere sì, quella di Villa no", async () => {
+    await as("andrea");
+    const w = new Set((await sources(SITE_CONDOMINIO)).map((r) => r.warehouse_id));
+    return [w.has(sqPao) && !w.has(sqDav) && !w.has(villaWh), [...w].join(", ")];
+  });
+  await safe("nessun costo tra le colonne restituite", async () => {
+    await db.exec("reset role");
+    const cols = (await db.query<{ c: string }>(
+      `select unnest(proargnames) as c from pg_proc where proname = 'report_material_sources' and pronamespace = 'public'::regnamespace`)).rows.map((r) => r.c);
+    return [cols.length > 0 && !cols.some((c) => /cost|valore|price/.test(c)), cols.join(", ")];
+  });
+  await safe("anon: report_material_sources non eseguibile", async () => {
+    await as(null);
+    await db.exec("set role anon");
+    const e = await fails("select * from public.report_material_sources($1)", [SITE_VILLA]);
+    await db.exec("reset role");
+    return [e !== null, e ?? "eseguito"];
+  });
+
+  // --- Rapportino: prestito, presenti, autorizzazioni ----------------------------------------
+  console.log("\n  Rapportino: materiale affidato, presenti e prestiti");
+  const r1 = randomUUID();
+  const r2 = randomUUID();
+  const l1 = randomUUID(); // squadra di Paolo (in prestito a Villa), usato da Paolo
+  const l2 = randomUUID(); // squadra di Davide (assegnato a Villa), usato da Giuseppe
+  const report = (id: string, workers: string[], materials: Record<string, unknown>[], notes = "Verifica 0017") => ({
+    id, site_id: SITE_VILLA, date: "2026-12-03", weather: "sereno", temperature: "5", problems: "", delays: "", notes,
+    incident: { occurred: false, description: "" },
+    workers: workers.map((e) => ({ employee_id: e, hours: "8" })),
+    works: [{ id: `${id.slice(0, 24)}000000000001`, description: "Posa blocchi", activity_id: null, quantity: "1", unit: "m²" }],
+    materials,
+  });
+  const line = (id: string, wh: string, emp: string, q: number, product = productCem) =>
+    ({ id, product_id: product, quantity: String(q), source: "affidato", warehouse_id: wh, employee_id: emp });
+  let r1Body = report(r1, [EMP_GIUSEPPE, EMP_PAOLO], [line(l1, sqPao, EMP_PAOLO, 2), line(l2, sqDav, EMP_GIUSEPPE, 3)]);
+
+  await safe("con il prestito presente nel rapportino: la sua squadra diventa ammessa (contesto rapportino)", async () => {
+    await as("luca");
+    await save(r1Body);
+    const w = new Set((await sources(SITE_VILLA, r1)).map((r) => r.warehouse_id));
+    return [w.has(sqPao) && w.has(sqDav), [...w].join(", ")];
+  });
+  await safe("un altro rapportino dello stesso cantiere, senza quel prestito: la squadra non è ammessa", async () => {
+    await as("luca");
+    await save(report(r2, [EMP_GIUSEPPE], []));
+    const w = new Set((await sources(SITE_VILLA, r2)).map((r) => r.warehouse_id));
+    const e1 = await saveFails(report(r2, [EMP_GIUSEPPE], [line(randomUUID(), sqPao, EMP_GIUSEPPE, 1)]));
+    const e2 = await saveFails(report(r2, [EMP_GIUSEPPE], [line(randomUUID(), sqDav, EMP_PAOLO, 1)]));
+    return [!w.has(sqPao) && code(e1) === "EC_PERMESSO" && code(e2) === "EC_DATI", `${[...w].join(", ")} | ${e1} | ${e2}`];
+  });
+  await safe("altro capocantiere: il rapportino di Luca non è consultabile (EC_PERMESSO)", async () => {
+    await as("andrea");
+    const e = await fails("select * from public.report_material_sources($1, $2)", [SITE_VILLA, r1]);
+    return [code(e) === "EC_PERMESSO", e ?? "nessun errore"];
+  });
+  await safe("scrittura diretta di una riga non ammessa: l'invio la rifiuta (EC_PERMESSO) e non scrive nulla", async () => {
+    await as("luca");
+    const bad = randomUUID();
+    await db.query(`insert into daily_report_materials (id, report_id, organization_id, product_id, quantity, source, warehouse_id, employee_id)
+                    values ($1, $2, $3, $4, 1, 'affidato', $5, $6)`, [bad, r2, ORG, productCem, sqPao, EMP_GIUSEPPE]);
+    const e = await fails("select public.submit_daily_report($1)", [r2]);
+    const left = await count("select 1 from stock_movements where source_type = 'rapportino' and source_id = $1", [r2]);
+    await db.query("delete from daily_report_materials where id = $1", [bad]);
+    return [code(e) === "EC_PERMESSO" && left === 0, `${e} | ${left}`];
+  });
+  await safe("invio: un movimento per riga; chi ha usato = la persona della riga; chi registra = l'autore", async () => {
+    await as("luca");
+    const n = await submit(r1);
+    const m = await moves(r1);
+    const ok = n === 2 && m.length === 2
+      && m.some((x) => x.key === `report:${r1}:line:${l1}` && x.from_wh === sqPao && x.emp === EMP_PAOLO)
+      && m.some((x) => x.key === `report:${r1}:line:${l2}` && x.from_wh === sqDav && x.emp === EMP_GIUSEPPE)
+      && m.every((x) => x.type === "scarico_cantiere" && x.usr === USERS.luca.profile);
+    await db.exec("reset role");
+    const linked = await count("select 1 from daily_report_materials d join stock_movements m on m.id = d.movement_id where d.report_id = $1 and d.employee_id = m.employee_id", [r1]);
+    return [ok && linked === 2, JSON.stringify(m)];
+  });
+
+  // --- Righe già scaricate: difesa contro le scritture dirette ------------------------------
+  console.log("\n  Righe già scaricate");
+  await safe("rapportino respinto e riaperto dall'autore: torna bozza con le righe scaricate", async () => {
+    await reject(r1);
+    await db.exec("reset role");
+    return [(await count("select 1 from daily_reports where id = $1 and status = 'bozza'", [r1])) === 1
+      && (await count("select 1 from daily_report_materials where report_id = $1 and movement_id is not null", [r1])) === 2];
+  });
+  await safe("scrittura diretta su una riga scaricata: articolo, magazzino, persona, origine e movimento rifiutati", async () => {
+    await as("luca");
+    const tries = [
+      ["update daily_report_materials set product_id = $2 where id = $1", [l2, otherProduct]],
+      ["update daily_report_materials set warehouse_id = $2 where id = $1", [l2, sqPao]],
+      ["update daily_report_materials set employee_id = $2 where id = $1", [l2, EMP_PAOLO]],
+      ["update daily_report_materials set source = 'magazzino', employee_id = null where id = $1", [l2]],
+      ["update daily_report_materials set movement_id = null where id = $1", [l2]],
+    ] as const;
+    const errs: (string | null)[] = [];
+    for (const [sql, params] of tries) errs.push(await fails(sql, [...params]));
+    await db.exec("reset role");
+    const mid = (await one<{ id: string }>("select id::text from stock_movements where operation_key = $1", [`report:${r1}:line:${l1}`]))!.id;
+    await as("luca");
+    const ins = await fails(`insert into daily_report_materials (report_id, organization_id, product_id, quantity, source, warehouse_id, employee_id, movement_id)
+                             values ($1, $2, $3, 1, 'affidato', $4, $5, $6)`, [r1, ORG, productCem, sqPao, EMP_PAOLO, mid]);
+    return [errs.every((e) => e !== null) && ins !== null, [...errs, ins].map(code).join(" / ")];
+  });
+  await safe("scrittura diretta: la quantità di una riga scaricata si cambia in bozza (la differenza la registra l'invio)", async () => {
+    await as("luca");
+    const n = (await db.query("update daily_report_materials set quantity = 3 where id = $1 returning 1", [l2])).rows.length;
+    return [n === 1, String(n)];
+  });
+  await safe("save_daily_report del titolare (rapportino suo): stesse regole sulle righe scaricate (EC_STATO)", async () => {
+    await db.exec("reset role");
+    await siteWarehouseOf(db, SITE_CONDOMINIO);
+    await seedTemp(db, await siteWarehouseOf(db, SITE_CONDOMINIO), "CEM-001", 2);
+    const condWh = await siteWarehouseOf(db, SITE_CONDOMINIO);
+    const ra = randomUUID();
+    const la = randomUUID();
+    const body = { ...report(ra, [EMP_PAOLO], [line(la, condWh, EMP_PAOLO, 1)]), site_id: SITE_CONDOMINIO };
+    await as("admin");
+    await save(body);
+    await submit(ra);
+    await one("select public.review_daily_report($1, 'respingi', 'Verifica 0017')", [ra]);
+    await one("select public.reopen_daily_report($1)", [ra]);
+    const e = await saveFails({ ...body, materials: [{ ...body.materials[0], employee_id: EMP_FRANCESCO }] });
+    const ok = await saveFails({ ...body, materials: [{ ...body.materials[0], quantity: "1" }] });
+    return [code(e) === "EC_STATO" && ok === null, `${e} | ${ok}`];
+  });
+
+  // --- Reinvio: solo la differenza, dai movimenti immutabili --------------------------------
+  console.log("\n  Reinvio: solo la differenza");
+  await safe("caso di collaudo: riaperto, quantità ridotta (3 → 1), reinviato → un solo reso, verso l'origine, con l'utilizzatore originale", async () => {
+    await as("luca");
+    r1Body = report(r1, [EMP_GIUSEPPE, EMP_PAOLO], [line(l1, sqPao, EMP_PAOLO, 2), line(l2, sqDav, EMP_GIUSEPPE, 1)]);
+    await save(r1Body);
+    const before = await stockOf(db, sqDav, "CEM-001");
+    await as("luca");
+    const n = await submit(r1);
+    const m = (await moves(r1)).filter((x) => x.type === "reso_cantiere");
+    const after = await stockOf(db, sqDav, "CEM-001");
+    const audit = await count("select 1 from audit_logs where entity_id = $1 and action = 'rapportino.rettifica_consumi'", [r1]);
+    return [n === 1 && m.length === 1 && m[0].key === `report:${r1}:line:${l2}:rettifica:1` && Number(m[0].q) === 2
+      && m[0].to_wh === sqDav && m[0].emp === EMP_GIUSEPPE && after - before === 2 && audit === 1, JSON.stringify({ n, m, before, after, audit })];
+  });
+  await safe("reinvio senza modifiche: nessun movimento", async () => {
+    await reject(r1);
+    const before = (await moves(r1)).length;
+    await as("luca");
+    const n = await submit(r1);
+    return [n === 0 && (await moves(r1)).length === before, `${n}`];
+  });
+  await safe("quantità aumentata (1 → 4): uno scarico di 3 con chiave :rettifica:2, stessa origine e persona", async () => {
+    await reject(r1);
+    r1Body = report(r1, [EMP_GIUSEPPE, EMP_PAOLO], [line(l1, sqPao, EMP_PAOLO, 2), line(l2, sqDav, EMP_GIUSEPPE, 4)]);
+    await save(r1Body);
+    const n = await submit(r1);
+    const m = (await moves(r1)).find((x) => x.key === `report:${r1}:line:${l2}:rettifica:2`);
+    return [n === 1 && m?.type === "scarico_cantiere" && Number(m.q) === 3 && m.from_wh === sqDav && m.emp === EMP_GIUSEPPE, JSON.stringify(m)];
+  });
+  await safe("rettifica in più con l'utilizzatore non più presente: EC_DATI, nulla scritto", async () => {
+    await reject(r1);
+    const before = (await moves(r1)).length;
+    await as("luca");
+    await save(report(r1, [EMP_PAOLO], [line(l1, sqPao, EMP_PAOLO, 2), line(l2, sqDav, EMP_GIUSEPPE, 5)]));
+    const e = await fails("select public.submit_daily_report($1)", [r1]);
+    return [code(e) === "EC_DATI" && /non è più tra i presenti/.test(e ?? "") && (await moves(r1)).length === before, e ?? "nessun errore"];
+  });
+  await safe("rettifica in più da un magazzino non più ammesso (prestito tolto): EC_PERMESSO", async () => {
+    await as("luca");
+    await save(report(r1, [EMP_GIUSEPPE], [line(l1, sqPao, EMP_PAOLO, 3), line(l2, sqDav, EMP_GIUSEPPE, 4)]));
+    const e = await fails("select public.submit_daily_report($1)", [r1]);
+    return [code(e) === "EC_PERMESSO", e ?? "nessun errore"];
+  });
+  await safe("riga tolta (anche con il prestito non più presente): reso del netto verso l'origine, con l'utilizzatore originale", async () => {
+    await as("luca");
+    await save(report(r1, [EMP_GIUSEPPE], [line(l2, sqDav, EMP_GIUSEPPE, 4)]));
+    const n = await submit(r1);
+    const m = (await moves(r1)).find((x) => x.key === `report:${r1}:line:${l1}:rettifica:1`);
+    return [n === 1 && m?.type === "reso_cantiere" && Number(m.q) === 2 && m.to_wh === sqPao && m.emp === EMP_PAOLO, JSON.stringify(m)];
+  });
+  await safe("riga tolta, reinvio ripetuto: nessun doppio reso", async () => {
+    await reject(r1);
+    const before = (await moves(r1)).length;
+    await as("luca");
+    const n = await submit(r1);
+    return [n === 0 && (await moves(r1)).length === before, `${n}`];
+  });
+  await safe("cantiere non modificabile se il rapportino ha movimenti, anche di righe tolte", async () => {
+    await reject(r1);
+    const e = await saveFails({ ...report(r1, [EMP_GIUSEPPE], [line(l2, sqDav, EMP_GIUSEPPE, 4)]), site_id: SITE_CAPANNONE });
+    await as("luca");
+    await submit(r1);
+    return [code(e) === "EC_STATO", e ?? "nessun errore"];
+  });
+
+  // --- Origine chiusa: errore chiaro e regolarizzazione del titolare ---------------------------
+  console.log("\n  Origine chiusa e «Regolarizza reso»");
+  const r3 = randomUUID();
+  const l4 = randomUUID();
+  const r3Body = (q: number) => report(r3, [EMP_GIUSEPPE], [line(l4, sqClose, EMP_GIUSEPPE, q)]);
+  let regKey = "";
+  await safe("origine chiusa: il reinvio con meno materiale è rifiutato con un messaggio per il capocantiere (avvisa il titolare)", async () => {
+    await as("luca");
+    await save(r3Body(3));
+    await submit(r3);
+    await as("admin");
+    const closed = await fails("select public.close_warehouse($1)", [sqClose]);
+    await reject(r3);
+    await save(r3Body(1));
+    const before = (await moves(r3)).length;
+    await as("luca");
+    const e = await fails("select public.submit_daily_report($1)", [r3]);
+    const st = (await one<{ s: string }>("select status as s from daily_reports where id = $1", [r3]))!.s;
+    return [closed === null && code(e) === "EC_STATO" && /è chiuso/.test(e ?? "") && /Avvisa il titolare/.test(e ?? "") && /Regolarizza reso/.test(e ?? "")
+      && (await moves(r3)).length === before && st === "bozza", `${closed} | ${e} | ${st}`];
+  });
+  await safe("regolarizzazione: solo il titolare (capocantiere EC_PERMESSO)", async () => {
+    await as("luca");
+    const e = await reg({ operation_key: randomUUID(), report_id: r3, line_id: l4, to_warehouse_id: WH_CENTRAL, quantity: 2, reason: "Squadra sciolta" });
+    return [code(e) === "EC_PERMESSO", e ?? "nessun errore"];
+  });
+  await safe("regolarizzazione: quantità diversa da quella calcolata dal registro → EC_DATI; motivo mancante → EC_DATI", async () => {
+    await as("admin");
+    const e1 = await reg({ operation_key: randomUUID(), report_id: r3, line_id: l4, to_warehouse_id: WH_CENTRAL, quantity: 1, reason: "Squadra sciolta" });
+    const e2 = await reg({ operation_key: randomUUID(), report_id: r3, line_id: l4, to_warehouse_id: WH_CENTRAL, quantity: 2, reason: "" });
+    return [code(e1) === "EC_DATI" && code(e2) === "EC_DATI", `${e1} | ${e2}`];
+  });
+  await safe("regolarizzazione del titolare: reso verso la destinazione scelta, utilizzatore originale, chiave :rettifica:1, audit", async () => {
+    await as("admin");
+    regKey = randomUUID();
+    const r = await regRun({ operation_key: regKey, report_id: r3, line_id: l4, to_warehouse_id: WH_CENTRAL, quantity: 2, reason: "Squadra sciolta, materiale rientrato in sede" });
+    const m = (await moves(r3)).find((x) => x.key === `report:${r3}:line:${l4}:rettifica:1`);
+    const audit = await count("select 1 from audit_logs where entity_id = $1 and action = 'rapportino.regolarizzazione_reso'", [r3]); // superuser (moves)
+    const rows = await count("select 1 from report_return_regularizations where report_id = $1", [r3]);
+    return [!r.duplicate && m?.type === "reso_cantiere" && Number(m.q) === 2 && m.to_wh === WH_CENTRAL && m.emp === EMP_GIUSEPPE
+      && m.usr === USERS.admin.profile && audit === 1 && rows === 1, JSON.stringify({ r, m, audit, rows })];
+  });
+  await safe("regolarizzazione ripetuta con la stessa chiave: duplicato, nessun movimento in più", async () => {
+    await as("admin");
+    const before = (await moves(r3)).length;
+    const r = await regRun({ operation_key: regKey, report_id: r3, line_id: l4, to_warehouse_id: WH_CENTRAL, quantity: 2, reason: "Squadra sciolta, materiale rientrato in sede" });
+    return [r.duplicate && (await moves(r3)).length === before, JSON.stringify(r)];
+  });
+  await safe("stessa chiave con destinazione, motivo o quantità diversi: EC_CHIAVE", async () => {
+    await as("admin");
+    const base = { operation_key: regKey, report_id: r3, line_id: l4, to_warehouse_id: WH_CENTRAL, quantity: 2, reason: "Squadra sciolta, materiale rientrato in sede" };
+    const e = [await reg({ ...base, to_warehouse_id: WH_DEPOSITO }), await reg({ ...base, reason: "Altro motivo scritto" }), await reg({ ...base, quantity: 1 })];
+    return [e.every((x) => code(x) === "EC_CHIAVE"), e.map(code).join(" / ")];
+  });
+  await safe("dopo la regolarizzazione il reinvio non registra un secondo reso", async () => {
+    await as("luca");
+    const before = (await moves(r3)).length;
+    const n = await submit(r3);
+    const st = (await one<{ s: string }>("select status as s from daily_reports where id = $1", [r3]))!.s;
+    const resi = (await moves(r3)).filter((x) => x.type === "reso_cantiere").length;
+    return [n === 0 && (await moves(r3)).length === before && st === "inviato" && resi === 1, `${n} | ${st} | ${resi}`];
+  });
+  await safe("report_return_regularizations: non leggibile né scrivibile dalle API; UPDATE, DELETE e TRUNCATE rifiutati anche al proprietario", async () => {
+    await as("admin");
+    const read = await fails("select 1 from report_return_regularizations");
+    const errs: (string | null)[] = [];
+    for (const who of ["postgres", "service_role"] as const) {
+      await db.exec("reset role");
+      if (who === "service_role") await db.exec("set role service_role");
+      errs.push(await fails("update report_return_regularizations set reason = 'x' where report_id = $1", [r3]));
+      errs.push(await fails("delete from report_return_regularizations where report_id = $1", [r3]));
+      await db.exec("begin");
+      errs.push(await fails("truncate report_return_regularizations"));
+      await db.exec("rollback");
+    }
+    await db.exec("reset role");
+    return [read !== null && errs.every((e) => e !== null) && (await count("select 1 from report_return_regularizations where report_id = $1", [r3])) === 1,
+      [read, ...errs].map(code).join(" / ")];
+  });
+
+  // --- Percorsi di scarico e «chi ha usato» -------------------------------------------------
+  console.log("\n  Percorsi di scarico e chi ha usato il materiale");
+  const mv = (o: Record<string, unknown>) => ({ product_id: productCem, quantity: 1, type: "scarico_cantiere", site_id: SITE_VILLA, operation_key: randomUUID(), ...o });
+  await safe("register_stock_movement: capocantiere con un'altra persona come utilizzatore → EC_PERMESSO", async () => {
+    await as("luca");
+    // Magazzino del suo cantiere (accessibile anche prima della 0017): l'errore viene dall'utilizzatore.
+    const e = await rsm(mv({ from_warehouse_id: villaWh, employee_id: EMP_DAVIDE }));
+    return [code(e) === "EC_PERMESSO" && /solo il materiale che hai usato tu/.test(e ?? ""), e ?? "nessun errore"];
+  });
+  await safe("register_stock_movement: capocantiere da una squadra di un altro cantiere → EC_PERMESSO", async () => {
+    await as("luca");
+    const e = await rsm(mv({ from_warehouse_id: sqPao }));
+    return [code(e) === "EC_PERMESSO", e ?? "nessun errore"];
+  });
+  await safe("register_stock_movement: consumo ammesso; utilizzatore = chi registra (capocantiere); reinvio identico = duplicato; dati diversi → EC_CHIAVE", async () => {
+    await as("luca");
+    const k = randomUUID();
+    const body = mv({ from_warehouse_id: sqDav, operation_key: k, reason: "Consumo di prova" });
+    const id1 = (await one<{ id: string }>("select public.register_stock_movement($1::jsonb)::text as id", [JSON.stringify(body)]))!.id;
+    const id2 = (await one<{ id: string }>("select public.register_stock_movement($1::jsonb)::text as id", [JSON.stringify(body)]))!.id;
+    const diff = await rsm({ ...body, reason: "Altra causale" });
+    await db.exec("reset role");
+    const row = await one<{ emp: string; usr: string }>("select employee_id::text as emp, user_id::text as usr from stock_movements where id = $1", [id1]);
+    return [id1 === id2 && code(diff) === "EC_CHIAVE" && row?.emp === EMP_LUCA && row.usr === USERS.luca.profile, `${diff} | ${JSON.stringify(row)}`];
+  });
+  await safe("register_stock_movement: titolare, scarico manuale da un magazzino fisso → EC_DATI", async () => {
+    await as("admin");
+    const e = await rsm(mv({ mode: "manuale", from_warehouse_id: WH_CENTRAL, employee_id: EMP_DAVIDE }));
+    return [code(e) === "EC_DATI", e ?? "nessun errore"];
+  });
+  await safe("register_stock_movement: titolare con utilizzatore indicato → user_id titolare, employee_id = persona indicata", async () => {
+    await as("admin");
+    const id = (await one<{ id: string }>("select public.register_stock_movement($1::jsonb)::text as id",
+      [JSON.stringify(mv({ from_warehouse_id: sqDav, employee_id: EMP_DAVIDE }))]))!.id;
+    await db.exec("reset role");
+    const row = await one<{ emp: string; usr: string }>("select employee_id::text as emp, user_id::text as usr from stock_movements where id = $1", [id]);
+    return [row?.emp === EMP_DAVIDE && row.usr === USERS.admin.profile, JSON.stringify(row)];
+  });
+  await safe("register_stock_movement: titolare senza utilizzatore, persona non attiva o di un'altra organizzazione → EC_DATI", async () => {
+    await as("admin");
+    const e = [await rsm(mv({ from_warehouse_id: sqDav })), await rsm(mv({ from_warehouse_id: sqDav, employee_id: inactiveEmp })),
+      await rsm(mv({ from_warehouse_id: sqDav, employee_id: foreignEmp }))];
+    return [e.every((x) => code(x) === "EC_DATI"), e.join(" | ")];
+  });
+  await safe("register_stock_movement: utilizzatore su un movimento che non è un consumo → EC_DATI", async () => {
+    await as("admin");
+    const e = await rsm({ product_id: productCem, quantity: 1, type: "carico_iniziale", to_warehouse_id: WH_CENTRAL, employee_id: EMP_DAVIDE, operation_key: randomUUID() });
+    return [code(e) === "EC_DATI", e ?? "nessun errore"];
+  });
+  const opBody = (o: Record<string, unknown>) => ({ kind: "consumo", operation_key: randomUUID(), site_id: SITE_VILLA, lines: [{ product_id: productCem, quantity: 1 }], ...o });
+  await safe("register_stock_operation: operaio dalla squadra di un collega → EC_PERMESSO; con un altro utilizzatore → EC_PERMESSO", async () => {
+    await as("giuseppe");
+    const e1 = await rso(opBody({ from_warehouse_id: sqDav }));
+    const e2 = await rso(opBody({ from_warehouse_id: villaWh, employee_id: EMP_DAVIDE }));
+    return [code(e1) === "EC_PERMESSO" && code(e2) === "EC_PERMESSO", `${e1} | ${e2}`];
+  });
+  await safe("register_stock_operation: capocantiere con un altro utilizzatore → EC_PERMESSO; titolare da un fisso → EC_DATI", async () => {
+    await as("luca");
+    const e1 = await rso(opBody({ from_warehouse_id: villaWh, employee_id: EMP_DAVIDE }));
+    await as("admin");
+    const e2 = await rso(opBody({ from_warehouse_id: WH_CENTRAL, employee_id: EMP_DAVIDE }));
+    return [code(e1) === "EC_PERMESSO" && code(e2) === "EC_DATI", `${e1} | ${e2}`];
+  });
+  await safe("register_stock_operation: titolare con utilizzatore indicato → testata e movimento con user_id titolare ed employee_id indicato", async () => {
+    await as("admin");
+    const r = (await one<{ r: { id: string } }>("select public.register_stock_operation($1::jsonb) as r", [JSON.stringify(opBody({ from_warehouse_id: sqDav, employee_id: EMP_DAVIDE }))]))!.r;
+    await db.exec("reset role");
+    const row = await one<{ e1: string; u1: string; e2: string; u2: string }>(
+      `select o.employee_id::text as e1, o.user_id::text as u1, m.employee_id::text as e2, m.user_id::text as u2
+         from stock_operations o join stock_movements m on m.operation_id = o.id where o.id = $1`, [r.id]);
+    return [row?.e1 === EMP_DAVIDE && row.e2 === EMP_DAVIDE && row.u1 === USERS.admin.profile && row.u2 === USERS.admin.profile, JSON.stringify(row)];
+  });
+  await safe("register_stock_operation: stessa chiave, contenuto identico → duplicato; un solo campo diverso → EC_CHIAVE (uno per campo)", async () => {
+    await as("admin");
+    const supplier = (await db.query<{ id: string }>("select id::text from suppliers where organization_id = $1 and active order by id limit 2", [ORG])).rows;
+    const base = opBody({ from_warehouse_id: sqDav, employee_id: EMP_DAVIDE, note: "Nota", reason: "Motivo", document_ref: "DOC-1",
+      lines: [{ product_id: productCem, quantity: 1 }, { product_id: otherProduct, quantity: 1 }] });
+    const first = (await one<{ r: { duplicate: boolean } }>("select public.register_stock_operation($1::jsonb) as r", [JSON.stringify(base)]))!.r;
+    const again = (await one<{ r: { duplicate: boolean } }>("select public.register_stock_operation($1::jsonb) as r", [JSON.stringify({ ...base, client_recorded_at: new Date().toISOString() })]))!.r;
+    const variants: [string, Record<string, unknown>][] = [
+      ["note", { note: "Altra nota" }], ["motivo", { reason: "Altro motivo" }], ["documento", { document_ref: "DOC-2" }],
+      ["persona", { employee_id: EMP_GIUSEPPE }], ["cantiere", { site_id: SITE_CAPANNONE }], ["origine", { from_warehouse_id: villaWh }],
+      ["quantità", { lines: [{ product_id: productCem, quantity: 2 }, { product_id: otherProduct, quantity: 1 }] }],
+      ["righe", { lines: [{ product_id: productCem, quantity: 1 }] }],
+      ["fornitore", { supplier_id: supplier[0]?.id }],
+    ];
+    const out: string[] = [];
+    for (const [label, v] of variants) out.push(`${label}:${code(await rso({ ...base, ...v }))}`);
+    const acq = { kind: "acquisto", operation_key: randomUUID(), to_warehouse_id: WH_CENTRAL, supplier_id: supplier[0]?.id, lines: [{ product_id: productCem, quantity: 1 }] };
+    await rso(acq);
+    out.push(`fornitore (acquisto):${code(await rso({ ...acq, supplier_id: supplier[1]?.id }))}`);
+    const rett = { kind: "rettifica", operation_key: randomUUID(), from_warehouse_id: WH_CENTRAL, adjustment: "aumento", reason: "Differenza inventario", lines: [{ product_id: productCem, quantity: 1 }] };
+    await rso(rett);
+    out.push(`verso:${code(await rso({ ...rett, adjustment: "diminuzione" }))}`);
+    return [!first.duplicate && again.duplicate && out.every((x) => x.endsWith(":EC_CHIAVE")), out.join(", ")];
+  });
+  await safe("assign_and_consume: solo il titolare (EC_PERMESSO); utilizzatore e motivo obbligatori; origine fissa e destinazione temporanea", async () => {
+    const body = { operation_key: randomUUID(), from_warehouse_id: WH_CENTRAL, to_warehouse_id: sqDav, site_id: SITE_VILLA, employee_id: EMP_DAVIDE,
+      reason: "Materiale preso al volo", lines: [{ product_id: productCem, quantity: 2 }] };
+    await as("luca");
+    const e1 = await aac(body);
+    await as("admin");
+    const e2 = await aac({ ...body, employee_id: null });
+    const e3 = await aac({ ...body, reason: "" });
+    const e4 = await aac({ ...body, from_warehouse_id: sqPao });
+    const e5 = await aac({ ...body, to_warehouse_id: WH_DEPOSITO });
+    return [code(e1) === "EC_PERMESSO" && [e2, e3, e4, e5].every((x) => code(x) === "EC_DATI"), [e1, e2, e3, e4, e5].map(code).join(" / ")];
+  });
+  await safe("assign_and_consume: affidamento + consumo in una transazione; user_id titolare, employee_id indicato; duplicato; dati diversi → EC_CHIAVE", async () => {
+    await as("admin");
+    const k = randomUUID();
+    const body = { operation_key: k, from_warehouse_id: WH_CENTRAL, to_warehouse_id: sqDav, site_id: SITE_VILLA, employee_id: EMP_DAVIDE,
+      reason: "Materiale preso al volo", lines: [{ product_id: productCem, quantity: 2 }] };
+    const sq0 = await stockOf(db, sqDav, "CEM-001");
+    await as("admin");
+    const r1x = (await one<{ r: { affidamento: { id: string }; consumo: { id: string }; duplicate: boolean } }>("select public.assign_and_consume($1::jsonb) as r", [JSON.stringify(body)]))!.r;
+    const r2x = (await one<{ r: { duplicate: boolean } }>("select public.assign_and_consume($1::jsonb) as r", [JSON.stringify(body)]))!.r;
+    const diff = await aac({ ...body, employee_id: EMP_GIUSEPPE });
+    await db.exec("reset role");
+    const m = (await db.query<{ type: string; emp: string; usr: string; key: string }>(
+      `select type, employee_id::text as emp, user_id::text as usr, operation_key as key from stock_movements where operation_id in ($1, $2) order by seq`,
+      [r1x.affidamento.id, r1x.consumo.id])).rows;
+    const sq1 = await stockOf(db, sqDav, "CEM-001");
+    return [!r1x.duplicate && r2x.duplicate && code(diff) === "EC_CHIAVE" && m.length === 2 && sq1 === sq0
+      && m[0].type === "affidamento" && m[0].emp === EMP_DAVIDE && m[0].key === `affcons:${k}:aff:line:1`
+      && m[1].type === "scarico_cantiere" && m[1].emp === EMP_DAVIDE && m[1].key === `affcons:${k}:con:line:1`
+      && m.every((x) => x.usr === USERS.admin.profile), JSON.stringify({ m, diff, sq0, sq1 })];
+  });
+  await safe("assign_and_consume: stato parziale (una sola testata) → EC_CHIAVE, nulla scritto", async () => {
+    const k = randomUUID();
+    await db.exec("reset role");
+    await db.query(`insert into stock_operations (organization_id, number, kind, from_warehouse_id, to_warehouse_id, employee_id, note, reason, document_ref, operation_key)
+                    values ($1, 'MOV-VERIFICA', 'affidamento', $2, $3, $4, '', 'Materiale preso al volo', '', $5)`, [ORG, WH_CENTRAL, sqDav, EMP_DAVIDE, `affcons:${k}:aff`]);
+    const before = await count("select 1 from stock_movements");
+    await as("admin");
+    const e = await aac({ operation_key: k, from_warehouse_id: WH_CENTRAL, to_warehouse_id: sqDav, site_id: SITE_VILLA, employee_id: EMP_DAVIDE,
+      reason: "Materiale preso al volo", lines: [{ product_id: productCem, quantity: 1 }] });
+    await db.exec("reset role");
+    return [code(e) === "EC_CHIAVE" && (await count("select 1 from stock_movements")) === before, e ?? "nessun errore"];
+  });
+  await safe("assign_and_consume multi-riga: due articoli, una chiave, quattro movimenti; una riga oltre la giacenza annulla tutto", async () => {
+    await as("admin");
+    const k = randomUUID();
+    const body = { operation_key: k, from_warehouse_id: WH_CENTRAL, to_warehouse_id: sqDav, site_id: SITE_VILLA, employee_id: EMP_DAVIDE,
+      reason: "Materiale preso al volo", lines: [{ product_id: productCem, quantity: 1 }, { product_id: otherProduct, quantity: 1 }] };
+    await one("select public.assign_and_consume($1::jsonb)", [JSON.stringify(body)]);
+    await db.exec("reset role");
+    const n = await count("select 1 from stock_movements where operation_key like $1", [`affcons:${k}:%`]);
+    const users = await count("select 1 from stock_movements where operation_key like $1 and user_id <> $2", [`affcons:${k}:%`, USERS.admin.profile]);
+    const before = await count("select 1 from stock_movements");
+    const opsBefore = await count("select 1 from stock_operations");
+    await as("admin");
+    const e = await aac({ ...body, operation_key: randomUUID(), lines: [{ product_id: productCem, quantity: 1 }, { product_id: otherProduct, quantity: 999999 }] });
+    await db.exec("reset role");
+    const after = await count("select 1 from stock_movements");
+    const opsAfter = await count("select 1 from stock_operations");
+    return [n === 4 && users === 0 && e !== null && after === before && opsAfter === opsBefore, JSON.stringify({ n, users, e, before, after, opsBefore, opsAfter })];
+  });
+  await safe("rientro (non consumo): il capocantiere indica un'altra persona dal magazzino del suo cantiere → accettato; user_id = capocantiere", async () => {
+    await as("luca");
+    const r = (await one<{ r: { id: string } }>("select public.register_stock_operation($1::jsonb) as r", [JSON.stringify({
+      kind: "rientro", operation_key: randomUUID(), from_warehouse_id: villaWh, to_warehouse_id: WH_CENTRAL, employee_id: EMP_DAVIDE,
+      lines: [{ product_id: productCem, quantity: 1 }] })]))!.r;
+    await db.exec("reset role");
+    const row = await one<{ e: string; u: string }>("select employee_id::text as e, user_id::text as u from stock_movements where operation_id = $1", [r.id]);
+    return [row?.e === EMP_DAVIDE && row.u === USERS.luca.profile, JSON.stringify(row)];
+  });
+  await safe("consegna di una richiesta: affidamento al magazzino del cantiere (responsabile), nessuno scarico", async () => {
+    await db.exec("reset role"); // richiesta approvata di prova, scritta come superuser
+    const req = (await one<{ id: string }>("insert into material_requests (organization_id, site_id, requester_id, needed_by, status) values ($1, $2, $3, current_date + 2, 'approvata') returning id::text",
+      [ORG, SITE_VILLA, USERS.admin.profile]))!.id;
+    const item = (await one<{ id: string }>("insert into material_request_items (request_id, organization_id, product_id, quantity_requested, quantity_approved) values ($1, $2, $3, 5, 5) returning id::text",
+      [req, ORG, productCem]))!.id;
+    const wh0 = await stockOf(db, villaWh, "CEM-001");
+    await as("admin");
+    const k = randomUUID();
+    await one("select public.deliver_material_request($1, $2, $3::jsonb, 'Consegna di prova', $4)", [req, WH_CENTRAL, JSON.stringify([{ item_id: item, quantity: 2 }]), k]);
+    await db.exec("reset role");
+    const m = await one<{ type: string; to_wh: string; emp: string; site: string }>(
+      "select type, to_warehouse_id::text as to_wh, employee_id::text as emp, site_id::text as site from stock_movements where operation_key = $1",
+      [`request:${req}:delivery:${k}:${item}`]);
+    const wh1 = await stockOf(db, villaWh, "CEM-001");
+    return [m?.type === "affidamento" && m.to_wh === villaWh && m.emp === EMP_LUCA && m.site === SITE_VILLA && wh1 - wh0 === 2, JSON.stringify({ m, wh0, wh1 })];
+  });
+  await safe("consegna registrata prima della 0017 (scarico dal fisso), ripetuta: riconosciuta come duplicato", async () => {
+    await db.exec("reset role"); // richiesta approvata di prova, scritta come superuser
+    const req = (await one<{ id: string }>("insert into material_requests (organization_id, site_id, requester_id, needed_by, status) values ($1, $2, $3, current_date + 2, 'approvata') returning id::text",
+      [ORG, SITE_VILLA, USERS.admin.profile]))!.id;
+    const item = (await one<{ id: string }>("insert into material_request_items (request_id, organization_id, product_id, quantity_requested, quantity_approved) values ($1, $2, $3, 5, 5) returning id::text",
+      [req, ORG, productCem]))!.id;
+    const k = randomUUID();
+    await db.exec("reset role");
+    await db.query("select set_config('request.jwt.claim.sub', '', false)");
+    await db.query(`select public._post_movement($1, jsonb_build_object('product_id', $2::text, 'quantity', 1, 'type', 'scarico_cantiere',
+                      'from_warehouse_id', $3::text, 'site_id', $4::text, 'source_type', 'richiesta', 'source_id', $5::text, 'operation_key', $6::text))`,
+      [ORG, productCem, WH_CENTRAL, SITE_VILLA, req, `request:${req}:delivery:${k}:${item}`]);
+    const before = await count("select 1 from stock_movements");
+    await as("admin");
+    const n = (await one<{ n: number }>("select public.deliver_material_request($1, $2, $3::jsonb, '', $4) as n", [req, WH_CENTRAL, JSON.stringify([{ item_id: item, quantity: 1 }]), k]))!.n;
+    await db.exec("reset role");
+    return [n === 0 && (await count("select 1 from stock_movements")) === before, String(n)];
+  });
+
+  // --- Righe storiche: scaricate con una chiave precedente alla 0017 -------------------------
+  console.log("\n  Righe storiche (chiave precedente alla 0017)");
+  {
+    // Come i dati dimostrativi: riga «magazzino» scaricata con la chiave report:{r}:submit:{n}.
+    const rl = randomUUID();
+    const ll = randomUUID();
+    const legacyBody = report(rl, [EMP_GIUSEPPE], [{ id: ll, product_id: productCem, quantity: "2", source: "magazzino", warehouse_id: WH_CENTRAL }], "Verifica righe storiche");
+    let ready = false;
+    try {
+      await as("luca");
+      await save(legacyBody);
+      await db.exec("reset role");
+      await db.query("select set_config('request.jwt.claim.sub', '', false)");
+      const mv = (await one<{ id: string }>(`select public._post_movement($1, jsonb_build_object('product_id', $2::text, 'quantity', 2, 'type', 'scarico_cantiere',
+                      'from_warehouse_id', $3::text, 'site_id', $4::text, 'source_type', 'rapportino', 'source_id', $5::text,
+                      'operation_key', $6::text))::text as id`, [ORG, productCem, WH_CENTRAL, SITE_VILLA, rl, `report:${rl}:submit:0`]))!.id;
+      await db.query("update daily_report_materials set movement_id = $2 where id = $1", [ll, mv]);
+      ready = true;
+    } catch (e) {
+      check("righe storiche: dati di prova preparati", false, (e as Error).message);
+    }
+    if (ready) {
+      await safe("riga storica: la bozza si salva invariata, senza perdite", async () => {
+        await as("luca");
+        const e = await saveFails(legacyBody);
+        await db.exec("reset role");
+        const row = await one<{ q: string; src: string; wh: string; mv: string | null }>(
+          "select quantity::text as q, source as src, warehouse_id::text as wh, movement_id::text as mv from daily_report_materials where id = $1", [ll]);
+        return [e === null && row?.q === "2.000" && row.src === "magazzino" && row.wh === WH_CENTRAL && row.mv !== null, `${e} ${JSON.stringify(row)}`];
+      });
+      await safe("riga storica: quantità cambiata o riga tolta con save_daily_report → EC_STATO, nulla cambia", async () => {
+        await as("luca");
+        const e1 = await saveFails({ ...legacyBody, materials: [{ ...legacyBody.materials[0], quantity: "1" }] });
+        const e2 = await saveFails({ ...legacyBody, materials: [] });
+        await db.exec("reset role");
+        const q = (await one<{ q: string }>("select quantity::text as q from daily_report_materials where id = $1", [ll]))?.q;
+        return [code(e1) === "EC_STATO" && code(e2) === "EC_STATO" && q === "2.000", `${e1} | ${e2} | ${q}`];
+      });
+      await safe("riga storica: modifica o cancellazione diretta dalle API → EC_STATO", async () => {
+        await as("luca");
+        const e1 = await fails("update daily_report_materials set quantity = 1 where id = $1", [ll]);
+        const e2 = await fails("delete from daily_report_materials where id = $1", [ll]);
+        await db.exec("reset role");
+        const n = await count("select 1 from daily_report_materials where id = $1 and quantity = 2", [ll]);
+        return [code(e1) === "EC_STATO" && code(e2) === "EC_STATO" && n === 1, `${e1} | ${e2} | ${n}`];
+      });
+      await safe("riga storica: l'invio non la riscarica e non la rifiuta (come prima della 0017)", async () => {
+        await as("luca");
+        const before = (await moves(rl)).length;
+        await as("luca");
+        const n = await submit(rl);
+        const after = await moves(rl);
+        const st = (await one<{ s: string }>("select status as s from daily_reports where id = $1", [rl]))!.s;
+        return [n === 0 && after.length === before && before === 1 && st === "inviato", JSON.stringify({ n, before, after: after.length, st })];
+      });
+    }
+  }
+
+  // --- Catalogo: privilegi, scrittori del registro, ordine dei lock ---------------------------
+  console.log("\n  Catalogo");
+  // --- Coerenza TS ↔ SQL: stessa matrice ruolo × contesto × persona × magazzino ------------------
+  await safe("coerenza TS↔SQL: canConsumeFrom (TS) = _consume_allowed (SQL) su ruolo × cantiere × magazzino × persona, stessi dati", async () => {
+    await db.exec("reset role");
+    const emps = (await db.query<{ id: string; site_id: string | null; status: string }>("select id::text, site_id::text, status from employees where organization_id = $1", [ORG])).rows;
+    const sitesRows = (await db.query<{ id: string; foreman_id: string | null }>("select id::text, foreman_id::text from sites where organization_id = $1", [ORG])).rows;
+    const whs = (await db.query<{ id: string; kind: string; active: boolean; site_id: string | null; responsible_employee_id: string | null }>(
+      "select id::text, kind, active, site_id::text, responsible_employee_id::text from warehouses where organization_id = $1", [ORG])).rows;
+    const tsDb = {
+      employees: emps.map((e) => ({ id: e.id, siteId: e.site_id, status: e.status })),
+      sites: sitesRows.map((x) => ({ id: x.id, foremanId: x.foreman_id })),
+      users: [],
+      warehouses: whs.map((w) => ({ id: w.id, kind: w.kind, active: w.active, siteId: w.site_id, responsibleEmployeeId: w.responsible_employee_id, isMain: w.kind === "principale" })),
+    } as unknown as Parameters<typeof canConsumeFrom>[0];
+    const callers: [AppRole, string | null][] = [["admin", null], ["capocantiere", EMP_LUCA], ["capocantiere", EMP_ANDREA], ["operaio", EMP_GIUSEPPE], ["operaio", EMP_DAVIDE], ["operaio", EMP_PAOLO]];
+    const contexts: ConsumeContext[] = ["consumo", "lavoro"];
+    const diffs: string[] = [];
+    let cases = 0;
+    for (const [role, emp] of callers)
+      for (const ctx of contexts)
+        for (const site of [SITE_VILLA, SITE_CONDOMINIO])
+          for (const wh of whs) {
+            const sql = (await one<{ ok: boolean }>("select public._consume_allowed($1, $2, $3, $4, null, $5, $6) as ok", [ORG, site, wh.id, ctx, role, emp]))!.ok;
+            const ts = canConsumeFrom(tsDb, wh.id, { siteId: site, context: ctx, report: null, role, callerEmployeeId: emp });
+            cases++;
+            if (sql !== ts) diffs.push(`${role}/${emp?.slice(-2)}/${ctx}/${site.slice(-2)}/${wh.kind}:${wh.id.slice(-4)} sql=${sql} ts=${ts}`);
+          }
+    return [cases > 100 && diffs.length === 0, `${cases} casi; ${diffs.slice(0, 5).join(" | ")}`];
+  });
+  await safe("funzioni interne della 0017 non eseguibili da authenticated né da anon", async () => {
+    await db.exec("reset role");
+    const bad = (await db.query<{ f: string }>(
+      `select p.proname as f from pg_proc p where p.pronamespace = 'public'::regnamespace
+          and p.proname in ('_authorized_people', '_consume_allowed', '_material_user', '_report_line_state', 'guard_report_material')
+          and (has_function_privilege('authenticated', p.oid, 'EXECUTE') or has_function_privilege('anon', p.oid, 'EXECUTE'))`)).rows.map((r) => r.f);
+    const exists = await count("select 1 from pg_proc where pronamespace = 'public'::regnamespace and proname in ('_authorized_people', '_consume_allowed', '_material_user', '_report_line_state')");
+    return [bad.length === 0 && exists === 4, bad.join(", ") || `${exists} funzioni`];
+  });
+  await safe("RPC nuove: SECURITY DEFINER, search_path fisso, eseguibili da authenticated e non da anon", async () => {
+    await db.exec("reset role");
+    const rows = (await db.query<{ f: string; ok: boolean }>(
+      `select p.proname as f, (p.prosecdef and p.proconfig @> array['search_path=public']
+                               and has_function_privilege('authenticated', p.oid, 'EXECUTE') and not has_function_privilege('anon', p.oid, 'EXECUTE')) as ok
+         from pg_proc p where p.pronamespace = 'public'::regnamespace
+          and p.proname in ('report_material_sources', 'regularize_report_return', 'assign_and_consume')`)).rows;
+    return [rows.length === 3 && rows.every((r) => r.ok), JSON.stringify(rows)];
+  });
+  await safe("nuovi scrittori del registro: lock dei movimenti come prima istruzione", async () => {
+    await db.exec("reset role");
+    const rows = (await db.query<{ f: string; first: string }>(
+      `select p.proname as f, coalesce(substring(lower(p.prosrc) from '\\mbegin\\M\\s+([^;]*);'), '') as first from pg_proc p
+        where p.pronamespace = 'public'::regnamespace and p.proname in ('assign_and_consume', 'regularize_report_return')`)).rows;
+    return [rows.length === 2 && rows.every((r) => r.first.startsWith("perform pg_advisory_xact_lock(hashtext('mov:'")), JSON.stringify(rows)];
+  });
+  await safe("ordine dei lock: nessuna funzione prende `lav:` dopo `mov:`", async () => {
+    await db.exec("reset role");
+    const bad = (await db.query<{ f: string }>(
+      `select p.proname as f from pg_proc p where p.pronamespace = 'public'::regnamespace
+          and position('hashtext(''lav:''' in p.prosrc) > 0 and position('hashtext(''mov:''' in p.prosrc) > 0
+          and position('hashtext(''lav:''' in p.prosrc) > position('hashtext(''mov:''' in p.prosrc)`)).rows.map((r) => r.f);
+    return [bad.length === 0, bad.join(", ")];
+  });
+  await safe("nessun confronto LIKE o regex sulle chiavi delle righe del rapportino", async () => {
+    await db.exec("reset role");
+    const bad = (await db.query<{ f: string }>(
+      `select p.proname as f from pg_proc p where p.pronamespace = 'public'::regnamespace and p.prosrc ~* 'operation_key\\s+(i?like|~)'`)).rows.map((r) => r.f);
+    return [bad.length === 0, bad.join(", ")];
+  });
+  await db.exec("reset role");
+}
+
+// ---------------------------------------------------------------------------
+// 0018 — Lavori degli operai e salvataggio atomico con il rapportino
+// ---------------------------------------------------------------------------
+const ACT_GIUSEPPE = "de000000-0007-4000-8000-000000000003"; // «Muratura nuove partizioni interne», Villa, assegnata a Giuseppe
+const ACT_DAVIDE = "de000000-0007-4000-8000-000000000002"; // Villa, assegnata a Davide
+
+async function lavoriOperaiChecks({ db, one, as, fails }: Pick<Ctx, "db" | "one" | "as" | "fails">) {
+  console.log("\nLavori degli operai e salvataggio atomico (0018)");
+  const code = (msg: string | null) => (msg === null ? "nessun errore" : (/(EC_[A-Z]+)/.exec(msg)?.[1] ?? msg));
+  const count = async (sql: string, params: unknown[] = []) => { await db.exec("reset role"); return (await one<{ n: number }>(`select count(*)::int as n from (${sql}) q`, params))!.n; };
+  const safe = async (name: string, fn: () => Promise<[boolean, string?]>) => {
+    try {
+      const [ok, detail] = await fn();
+      check(name, ok, detail ?? "");
+    } catch (e) {
+      check(name, false, (e as Error).message);
+    }
+  };
+  const rpc = async <T = Record<string, unknown>>(fn: string, p: unknown) => (await one<{ r: T }>(`select public.${fn}($1::jsonb) as r`, [JSON.stringify(p)]))!.r;
+  const rpcFails = (fn: string, p: unknown) => fails(`select public.${fn}($1::jsonb)`, [JSON.stringify(p)]);
+  const saveWith = async (p: unknown, ids: string[], key: string) =>
+    (await one<{ r: Record<string, unknown> }>("select public.save_daily_report_with_work($1::jsonb, $2::uuid[], $3) as r", [JSON.stringify(p), ids, key]))!.r;
+  const saveWithFails = (p: unknown, ids: string[], key: string) =>
+    fails("select public.save_daily_report_with_work($1::jsonb, $2::uuid[], $3)", [JSON.stringify(p), ids, key]);
+  const events = async (id: string) => {
+    await db.exec("reset role");
+    return (await db.query<{ seq: number; action: string; event_key: string; profile_id: string }>(
+      "select seq, action, event_key, profile_id::text from work_entry_events where work_entry_id = $1 order by seq", [id])).rows;
+  };
+  const entry = async (id: string) => {
+    await db.exec("reset role");
+    return (await one<{ status: string; report_id: string | null; event_seq: number; author_id: string; employee_id: string; hours: string }>(
+      "select status, report_id::text, event_seq, author_id::text, employee_id::text, hours::text from work_entries where id = $1", [id]))!;
+  };
+  const snapshot = async () => {
+    await db.exec("reset role");
+    return JSON.stringify((await db.query(`select
+      (select count(*) from daily_reports) r, (select count(*) from daily_report_materials) m, (select count(*) from daily_report_workers) w,
+      (select count(*) from stock_movements) mv, (select count(*) from work_entry_events) ev, (select count(*) from report_save_requests) rq,
+      (select string_agg(id::text || ':' || coalesce(report_id::text, '-') || ':' || status || ':' || event_seq, ',' order by id) from work_entries) we`)).rows[0]);
+  };
+
+  // --- Dati di prova (inventati) ----------------------------------------------------------
+  await db.exec("reset role");
+  const productCem = (await one<{ id: string }>("select id from products where organization_id = $1 and sku = 'CEM-001'", [ORG]))!.id;
+  const villaWh = await siteWarehouseOf(db, SITE_VILLA);
+  // Giuseppe e Davide assegnati a Villa (dato di prova): la regola è employees.site_id o capocantiere.
+  await db.query("update employees set site_id = $1 where id = any($2::uuid[])", [SITE_VILLA, [EMP_GIUSEPPE, EMP_DAVIDE]]);
+  const stock0 = await stockOf(db, villaWh, "CEM-001");
+  if (stock0 < 12) await seedTemp(db, villaWh, "CEM-001", 12 - stock0);
+  const workBody = (over: Record<string, unknown> = {}) => ({
+    operation_key: randomUUID(), activity_id: ACT_GIUSEPPE, progress: 90, hours: 6, description: "Posati blocchi forati lato nord",
+    notes: "", warehouse_id: villaWh, materials: [{ product_id: productCem, quantity: 4 }], photo_ids: [], ...over,
+  });
+  const reportBody = (id: string, materials: unknown[] = [], over: Record<string, unknown> = {}) => ({
+    id, site_id: SITE_VILLA, date: "2026-12-11", weather: "sereno", temperature: "", problems: "", delays: "", notes: "Verifica 0018",
+    incident: { occurred: false, description: "" }, workers: [{ employee_id: EMP_GIUSEPPE, hours: "6" }],
+    works: [{ id: randomUUID(), description: "Muratura", activity_id: ACT_GIUSEPPE, quantity: "", unit: "" }], materials, ...over,
+  });
+
+  // --- Registrazione ---------------------------------------------------------------------
+  console.log("\n  Registrazione e correzione");
+  const regBody = workBody({ author_id: USERS.luca.profile, employee_id: EMP_DAVIDE });
+  let entryId = "";
+  await safe("operaio registra: da verificare, autore ed esecutore dall'autenticazione (campi autore del client ignorati), evento 1 «inviato»", async () => {
+    await as("giuseppe");
+    const r = await rpc<{ id: string; duplicate: boolean }>("register_work_entry", regBody);
+    entryId = r.id;
+    const e = await entry(r.id);
+    const ev = await events(r.id);
+    return [!r.duplicate && e.status === "da_verificare" && e.author_id === USERS.giuseppe.profile && e.employee_id === EMP_GIUSEPPE
+      && e.event_seq === 1 && ev.length === 1 && ev[0].action === "inviato" && ev[0].event_key === `lav:${regBody.operation_key}`, JSON.stringify({ e, ev })];
+  });
+  await safe("registrazione: nessun movimento di magazzino", async () => {
+    return [(await count("select 1 from stock_movements where source_id = $1", [entryId])) === 0];
+  });
+  await safe("stessa chiave, stesso contenuto → duplicato, nessun evento né lavoro in più", async () => {
+    const before = await snapshot();
+    await as("giuseppe");
+    const r = await rpc<{ id: string; duplicate: boolean }>("register_work_entry", regBody);
+    return [r.duplicate && r.id === entryId && (await snapshot()) === before];
+  });
+  await safe("stessa chiave, contenuto diverso → EC_CHIAVE, nulla scritto", async () => {
+    const before = await snapshot();
+    await as("giuseppe");
+    const e = await rpcFails("register_work_entry", { ...regBody, hours: 7 });
+    return [code(e) === "EC_CHIAVE" && (await snapshot()) === before, e ?? ""];
+  });
+  await safe("permessi: titolare EC_PERMESSO; operaio su attività di un collega EC_PERMESSO; capocantiere su attività non sua EC_PERMESSO", async () => {
+    await as("admin");
+    const e1 = await rpcFails("register_work_entry", workBody());
+    await as("giuseppe");
+    const e2 = await rpcFails("register_work_entry", workBody({ activity_id: ACT_DAVIDE }));
+    await as("luca");
+    const e3 = await rpcFails("register_work_entry", workBody());
+    return [[e1, e2, e3].every((x) => code(x) === "EC_PERMESSO"), [e1, e2, e3].map(code).join(" / ")];
+  });
+  await safe("operaio non assegnato al cantiere → EC_PERMESSO", async () => {
+    await db.exec("reset role");
+    await db.query("update employees set site_id = $1 where id = $2", [SITE_CONDOMINIO, EMP_GIUSEPPE]);
+    await as("giuseppe");
+    const e = await rpcFails("register_work_entry", workBody());
+    await db.exec("reset role");
+    await db.query("update employees set site_id = $1 where id = $2", [SITE_VILLA, EMP_GIUSEPPE]);
+    return [code(e) === "EC_PERMESSO", e ?? ""];
+  });
+  await safe("magazzino fisso o non ammesso nel contesto «lavoro» → EC_PERMESSO; materiali senza magazzino → EC_DATI", async () => {
+    await as("giuseppe");
+    const e1 = await rpcFails("register_work_entry", workBody({ warehouse_id: WH_CENTRAL }));
+    const e2 = await rpcFails("register_work_entry", workBody({ warehouse_id: null }));
+    return [code(e1) === "EC_PERMESSO" && code(e2) === "EC_DATI", `${e1} | ${e2}`];
+  });
+  await safe("anon: le RPC dei lavori non sono eseguibili", async () => {
+    await db.exec("reset role");
+    await db.exec("set role anon");
+    const e = await rpcFails("register_work_entry", workBody());
+    await db.exec("reset role");
+    return [e !== null && /permission denied/i.test(e), e ?? ""];
+  });
+
+  // --- Revisione e correzione ------------------------------------------------------------
+  const corrKey = randomUUID();
+  await safe("revisione: operaio EC_PERMESSO; capocantiere di un altro cantiere EC_PERMESSO; motivo corto EC_DATI", async () => {
+    await as("giuseppe");
+    const e1 = await rpcFails("review_work_entry", { id: entryId, action: "conferma", operation_key: randomUUID() });
+    await as("andrea");
+    const e2 = await rpcFails("review_work_entry", { id: entryId, action: "conferma", operation_key: randomUUID() });
+    await as("luca");
+    const e3 = await rpcFails("review_work_entry", { id: entryId, action: "correzione", note: "no", operation_key: randomUUID() });
+    return [code(e1) === "EC_PERMESSO" && code(e2) === "EC_PERMESSO" && code(e3) === "EC_DATI", [e1, e2, e3].map(code).join(" / ")];
+  });
+  await safe("capocantiere chiede la correzione: da correggere, evento 2; stessa chiave → duplicato; nota diversa → EC_CHIAVE", async () => {
+    await as("luca");
+    const body = { id: entryId, action: "correzione", note: "Indica anche le ore del pomeriggio", operation_key: corrKey };
+    const r1 = await rpc<{ duplicate: boolean }>("review_work_entry", body);
+    const r2 = await rpc<{ duplicate: boolean }>("review_work_entry", body);
+    const e3 = await rpcFails("review_work_entry", { ...body, note: "Altra nota di correzione" });
+    const e = await entry(entryId);
+    const ev = await events(entryId);
+    return [!r1.duplicate && r2.duplicate && code(e3) === "EC_CHIAVE" && e.status === "da_correggere" && ev.length === 2 && ev[1].action === "correzione_richiesta",
+      JSON.stringify({ e, ev: ev.map((x) => x.action), e3 })];
+  });
+  const modKey = randomUUID();
+  await safe("correzione: solo l'autore (capocantiere EC_PERMESSO); l'autore corregge → da verificare, evento 3 con i campi cambiati", async () => {
+    await as("luca");
+    const e1 = await rpcFails("update_work_entry", { ...workBody(), id: entryId, hours: 8, operation_key: randomUUID() });
+    await as("giuseppe");
+    await rpc("update_work_entry", { ...workBody(), id: entryId, hours: 8, operation_key: modKey });
+    await db.exec("reset role");
+    const ev = (await one<{ action: string; before: { hours?: number }; after: { hours?: number } }>(
+      "select action, before, after from work_entry_events where work_entry_id = $1 and seq = 3", [entryId]))!;
+    const e = await entry(entryId);
+    return [code(e1) === "EC_PERMESSO" && e.status === "da_verificare" && Number(e.hours) === 8 && ev.action === "corretto"
+      && Number(ev.before.hours) === 6 && Number(ev.after.hours) === 8 && !("description" in ev.after), JSON.stringify({ e1, ev })];
+  });
+  await safe("correzione ripetuta con la stessa chiave → duplicato; contenuto diverso → EC_CHIAVE", async () => {
+    await as("giuseppe");
+    const r = await rpc<{ duplicate: boolean }>("update_work_entry", { ...workBody(), id: entryId, hours: 8, operation_key: modKey });
+    const e = await rpcFails("update_work_entry", { ...workBody(), id: entryId, hours: 9, operation_key: modKey });
+    return [r.duplicate && code(e) === "EC_CHIAVE" && (await entry(entryId)).event_seq === 3, e ?? ""];
+  });
+  await safe("conferma del capocantiere: verificato, evento 4", async () => {
+    await as("luca");
+    await rpc("review_work_entry", { id: entryId, action: "conferma", operation_key: randomUUID() });
+    const e = await entry(entryId);
+    return [e.status === "verificato" && e.event_seq === 4, JSON.stringify(e)];
+  });
+
+  // --- Cronologia e accessi ----------------------------------------------------------------
+  console.log("\n  Cronologia immutabile e accessi");
+  await safe("scritture dirette dalle API su work_entries, work_entry_events e report_save_requests rifiutate", async () => {
+    await as("giuseppe");
+    const e1 = await fails("update work_entries set hours = 1 where id = $1", [entryId]);
+    const e2 = await fails("insert into work_entry_events (organization_id, work_entry_id, seq, profile_id, action, event_key, content_hash) values ($1, $2, 99, $3, 'inviato', 'x', 'x')", [ORG, entryId, USERS.giuseppe.profile]);
+    await as("admin");
+    const e3 = await fails("delete from work_entries where id = $1", [entryId]);
+    const e4 = await fails("select * from report_save_requests");
+    return [[e1, e2, e3, e4].every((x) => x !== null && /permission denied/i.test(x)), [e1, e2, e3, e4].join(" | ")];
+  });
+  await safe("cronologia immutabile anche per il proprietario: UPDATE, DELETE, TRUNCATE su eventi e richieste; DELETE dei lavori", async () => {
+    await db.exec("reset role");
+    const r = await Promise.all([
+      fails("update work_entry_events set note = 'x' where work_entry_id = $1", [entryId]),
+      fails("delete from work_entry_events where work_entry_id = $1", [entryId]),
+      fails("truncate work_entry_events cascade"),
+      fails("truncate report_save_requests"),
+      fails("delete from work_entries where id = $1", [entryId]),
+    ]);
+    return [r.every((x) => code(x) === "EC_STATO"), r.map(code).join(" / ")];
+  });
+  await safe("lettura: autore e capocantiere del cantiere vedono il lavoro e la cronologia; capocantiere di un altro cantiere no", async () => {
+    await as("giuseppe");
+    const a = (await db.query("select id from work_entries where id = $1", [entryId])).rows.length;
+    const ae = (await db.query("select seq from work_entry_events where work_entry_id = $1", [entryId])).rows.length;
+    await as("luca");
+    const b = (await db.query("select id from work_entries where id = $1", [entryId])).rows.length;
+    await as("andrea");
+    const c = (await db.query("select id from work_entries where id = $1", [entryId])).rows.length;
+    const ce = (await db.query("select seq from work_entry_events where work_entry_id = $1", [entryId])).rows.length;
+    return [a === 1 && ae === 4 && b === 1 && c === 0 && ce === 0, JSON.stringify({ a, ae, b, c, ce })];
+  });
+  await safe("sequenza eventi: 1..n senza buchi, uguale a event_seq; chiavi univoche", async () => {
+    const ev = await events(entryId);
+    const e = await entry(entryId);
+    return [ev.every((x, i) => x.seq === i + 1) && ev.length === e.event_seq && new Set(ev.map((x) => x.event_key)).size === ev.length, JSON.stringify(ev)];
+  });
+
+  // --- Salvataggio atomico -----------------------------------------------------------------
+  console.log("\n  Salvataggio atomico del rapportino con i lavori");
+  const rep1 = randomUUID();
+  const line1 = randomUUID();
+  const rep1Body = reportBody(rep1, [{ id: line1, product_id: productCem, quantity: "4", source: "affidato", warehouse_id: villaWh, employee_id: EMP_GIUSEPPE }]);
+  const saveKey = randomUUID();
+  await safe("nuovo rapportino + collegamento: un solo salvataggio, evento 5 «collegato» con chiave link:{lavoro}:5, richiesta registrata", async () => {
+    await as("luca");
+    const r = await saveWith(rep1Body, [entryId], saveKey);
+    const e = await entry(entryId);
+    const ev = await events(entryId);
+    const rq = await count("select 1 from report_save_requests where operation_key = $1 and report_id = $2", [`rsave:${saveKey}`, rep1]);
+    return [r.id === rep1 && r.duplicate === false && e.report_id === rep1 && ev.length === 5 && ev[4].action === "collegato"
+      && ev[4].event_key === `link:${entryId}:5` && rq === 1, JSON.stringify({ r, e, ev: ev.at(-1) })];
+  });
+  await safe("retry dello stesso salvataggio: stesso risultato, nessun effetto (stato SQL identico)", async () => {
+    const before = await snapshot();
+    await as("luca");
+    const r = await saveWith(rep1Body, [entryId], saveKey);
+    return [r.duplicate === true && r.id === rep1 && (await snapshot()) === before, JSON.stringify(r)];
+  });
+  await safe("report_save_requests immutabile anche per il proprietario: UPDATE e DELETE della richiesta registrata (EC_STATO)", async () => {
+    await db.exec("reset role");
+    const e1 = await fails("update report_save_requests set content_hash = 'x' where operation_key = $1", [`rsave:${saveKey}`]);
+    const e2 = await fails("delete from report_save_requests where operation_key = $1", [`rsave:${saveKey}`]);
+    return [code(e1) === "EC_STATO" && code(e2) === "EC_STATO", `${e1} | ${e2}`];
+  });
+  await safe("stessa chiave, contenuto diverso → EC_CHIAVE, nulla scritto", async () => {
+    const before = await snapshot();
+    await as("luca");
+    const e1 = await saveWithFails({ ...rep1Body, notes: "Diverso" }, [entryId], saveKey);
+    const e2 = await saveWithFails(rep1Body, [], saveKey);
+    return [code(e1) === "EC_CHIAVE" && code(e2) === "EC_CHIAVE" && (await snapshot()) === before, `${e1} | ${e2}`];
+  });
+  await safe("collegamento già in atto, ripetuto con una chiave nuova: nessun evento", async () => {
+    await as("luca");
+    await saveWith(rep1Body, [entryId], randomUUID());
+    return [(await entry(entryId)).event_seq === 5];
+  });
+  await safe("doppio collegamento: lo stesso lavoro in un secondo rapportino → EC_STATO e rollback completo (il rapportino nuovo non esiste)", async () => {
+    const before = await snapshot();
+    const rep2 = randomUUID();
+    await as("luca");
+    const e = await saveWithFails(reportBody(rep2, [], { date: "2026-12-12" }), [entryId], randomUUID());
+    const exists = await count("select 1 from daily_reports where id = $1", [rep2]);
+    return [code(e) === "EC_STATO" && exists === 0 && (await snapshot()) === before, e ?? ""];
+  });
+  await safe("errore durante il collegamento (lavoro non confermato) su un rapportino esistente: testata, righe, eventi e richiesta invariati", async () => {
+    await as("giuseppe");
+    const other = (await rpc<{ id: string }>("register_work_entry", workBody({ materials: [], warehouse_id: null }))).id;
+    const before = await snapshot();
+    const notesBefore = (await one<{ n: string }>("select notes as n from daily_reports where id = $1", [rep1]))!.n;
+    await as("luca");
+    const e = await saveWithFails({ ...rep1Body, notes: "Modifica che non deve restare", materials: [] }, [entryId, other], randomUUID());
+    await db.exec("reset role");
+    const notesAfter = (await one<{ n: string }>("select notes as n from daily_reports where id = $1", [rep1]))!.n;
+    return [code(e) === "EC_STATO" && (await snapshot()) === before && notesAfter === notesBefore, `${e} | ${notesBefore} → ${notesAfter}`];
+  });
+  await safe("rapportino con lavori collegati: eliminazione e cambio di cantiere rifiutati (anche con save_daily_report della 0017)", async () => {
+    await as("luca");
+    const e1 = await fails("delete from daily_reports where id = $1", [rep1]);
+    const e2 = await rpcFails("save_daily_report", { ...rep1Body, site_id: SITE_CONDOMINIO, materials: [] });
+    return [e1 !== null && e2 !== null, `${e1} | ${e2}`];
+  });
+  await safe("scollegamento: tolto dal rapportino → evento «scollegato» con chiave unlink:{lavoro}:6; ricollegato → link:{lavoro}:7", async () => {
+    await as("luca");
+    await saveWith(rep1Body, [], randomUUID());
+    const a = await entry(entryId);
+    await saveWith(rep1Body, [entryId], randomUUID());
+    const ev = await events(entryId);
+    return [a.report_id === null && ev[5]?.event_key === `unlink:${entryId}:6` && ev[6]?.event_key === `link:${entryId}:7` && (await entry(entryId)).report_id === rep1,
+      JSON.stringify(ev.slice(5))];
+  });
+  await safe("lavoro collegato: correzione dell'autore e richiesta di correzione rifiutate (EC_STATO)", async () => {
+    await as("giuseppe");
+    const e1 = await rpcFails("update_work_entry", { ...workBody(), id: entryId, operation_key: randomUUID() });
+    await as("luca");
+    const e2 = await rpcFails("review_work_entry", { id: entryId, action: "correzione", note: "Ricontrolla tutto", operation_key: randomUUID() });
+    return [code(e1) === "EC_STATO" && code(e2) === "EC_STATO", `${e1} | ${e2}`];
+  });
+
+  // --- Disponibilità all'invio ---------------------------------------------------------------
+  console.log("\n  Disponibilità: il controllo definitivo è l'invio");
+  await safe("due lavori che insieme superano la giacenza: salvataggio ammesso, invio rifiutato (EC_GIACENZA), nessun movimento, giacenza mai negativa", async () => {
+    const avail = await stockOf(db, villaWh, "CEM-001");
+    const half = Math.floor(avail / 2) + 1;
+    const ids: string[] = [];
+    for (let i = 0; i < 2; i++) {
+      await as("giuseppe");
+      const id = (await rpc<{ id: string }>("register_work_entry", workBody({ materials: [{ product_id: productCem, quantity: half }] }))).id;
+      await as("luca");
+      await rpc("review_work_entry", { id, action: "conferma", operation_key: randomUUID() });
+      ids.push(id);
+    }
+    const rep = randomUUID();
+    const lines = ids.map(() => ({ id: randomUUID(), product_id: productCem, quantity: String(half), source: "affidato", warehouse_id: villaWh, employee_id: EMP_GIUSEPPE }));
+    await as("luca");
+    await saveWith(reportBody(rep, lines, { date: "2026-12-13" }), ids, randomUUID());
+    const mv = await count("select 1 from stock_movements");
+    await as("luca");
+    const e = await fails("select public.submit_daily_report($1)", [rep]);
+    const after = await stockOf(db, villaWh, "CEM-001");
+    return [code(e) === "EC_GIACENZA" && (await count("select 1 from stock_movements")) === mv && after === avail && after >= 0, `${e} | ${avail} → ${after}`];
+  });
+  await safe("invio del rapportino con lavori: scarica solo le righe del rapportino (un movimento), i lavori restano collegati", async () => {
+    await as("luca");
+    const n = await submitCount(db, rep1);
+    const mv = await count("select 1 from stock_movements where source_id = $1", [rep1]);
+    const e = await entry(entryId);
+    return [n === 1 && mv === 1 && e.report_id === rep1 && e.status === "verificato", JSON.stringify({ n, mv, e })];
+  });
+
+  // --- Catalogo ------------------------------------------------------------------------------
+  await safe("RPC 0018: SECURITY DEFINER, search_path fisso; interne non eseguibili da authenticated né anon", async () => {
+    await db.exec("reset role");
+    const pub = ["register_work_entry", "update_work_entry", "review_work_entry", "save_daily_report_with_work"];
+    const internal = ["_lav_lock", "_work_content", "_work_check_context", "_work_apply_progress", "_work_event", "_work_event_replay", "_jsonb_changed"];
+    const rows = (await db.query<{ proname: string; sd: boolean; cfg: string[] | null; auth: boolean; anon: boolean }>(
+      `select proname, prosecdef as sd, proconfig as cfg, has_function_privilege('authenticated', oid, 'execute') as auth,
+              has_function_privilege('anon', oid, 'execute') as anon
+         from pg_proc where pronamespace = 'public'::regnamespace and proname = any($1)`, [[...pub, ...internal]])).rows;
+    const bad = rows.filter((r) => r.anon || (pub.includes(r.proname) ? !r.sd || !r.auth || !(r.cfg ?? []).some((c) => c.startsWith("search_path=")) : r.auth));
+    return [rows.length === pub.length + internal.length && bad.length === 0, JSON.stringify(bad)];
+  });
+  await safe("ordine dei lock nelle RPC dei lavori: `lav:` come prima istruzione, nessun `mov:`", async () => {
+    await db.exec("reset role");
+    const rows = (await db.query<{ proname: string; src: string }>(
+      "select proname, prosrc as src from pg_proc where pronamespace = 'public'::regnamespace and proname = any($1)",
+      [["register_work_entry", "update_work_entry", "review_work_entry", "save_daily_report_with_work"]])).rows;
+    const bad = rows.filter((r) => !/^\s*declare[\s\S]*?begin\s*perform public\._lav_lock\(/i.test(r.src) || r.src.includes("'mov:'"));
+    return [rows.length === 4 && bad.length === 0, bad.map((b) => b.proname).join(", ")];
+  });
+}
+
+async function submitCount(db: Db, report: string) {
+  return Number((await db.query<{ n: number }>("select public.submit_daily_report($1) as n", [report])).rows[0].n);
 }

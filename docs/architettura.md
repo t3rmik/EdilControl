@@ -243,6 +243,38 @@ non li deve vedere.
 - **Ordine dei movimenti.** Ogni RPC che scrive movimenti esegue come prima istruzione
   `pg_advisory_xact_lock(hashtext('mov:' || org))`, poi blocca gli articoli `FOR UPDATE` in ordine di id: i
   movimenti di un'organizzazione si registrano uno alla volta e `seq` cresce nell'ordine di commit.
+  **Ordine dei lock (0017/0018):** chi prende entrambi prende `lav:` (lavori degli operai, 0018) **prima** di
+  `mov:`; nessuna funzione prende `lav:` dopo `mov:` (controllo da catalogo in `db:verify`).
+- **Consumi solo da materiale affidato (0017).** Uno `scarico_cantiere` parte solo da un magazzino temporaneo
+  attivo (furgone, squadra, magazzino del cantiere) ammesso da `_consume_allowed` nel contesto (`rapportino`,
+  `consumo`, `lavoro`); replica TS in `src/lib/domain/allowed-sources.ts`, con matrice di coerenza in
+  `db:verify`. Il movimento conserva `user_id` (chi esegue, sempre `auth_profile_id()`) ed `employee_id` (chi ha
+  usato il materiale). Nel consumo capocantiere e operaio indicano solo sé stessi; il titolare indica una persona
+  attiva. Le altre operazioni (affidamento, rientro…) non hanno questa regola. I resi del rapportino ricostruiscono
+  origine e utilizzatore dai movimenti immutabili, mai dal client. Le consegne delle richieste sono affidamenti al
+  magazzino del cantiere. «Affida e consuma» (titolare) registra affidamento + consumo, anche a più righe, in una
+  transazione con una sola chiave (`affcons:{k}:aff` / `:con`).
+- **Lavori degli operai (0018).** Tabelle `work_entries`, `work_entry_events` (cronologia append-only) e
+  `report_save_requests` (registro immutabile dei salvataggi atomici): solo lettura via RLS (titolare, autore,
+  capocantiere del cantiere; `report_save_requests` nessuna policy), nessuna scrittura diretta; UPDATE, DELETE e
+  TRUNCATE di eventi e richieste rifiutati da trigger. Scritture solo da quattro RPC SECURITY DEFINER:
+  `register_work_entry` (operaio o capocantiere assegnatario dell'attività e assegnato al cantiere; autore da
+  `auth_profile_id()`/`auth_employee_id()`, magazzino ammesso nel contesto `lavoro`), `update_work_entry` (solo
+  l'autore, da «da verificare» o «da correggere», non collegato), `review_work_entry` (conferma o richiesta di
+  correzione: titolare o capocantiere del cantiere) e `save_daily_report_with_work(p, ids, key)`.
+  Ogni azione scrive **un** evento con `seq = event_seq + 1` (riga del lavoro `FOR UPDATE`), unique
+  `(organization_id, event_key)` e `(work_entry_id, seq)`. Chiavi: dal client `lav:` `lavmod:` `lavrev:` + UUID;
+  dal server `link:{lavoro}:{seq}` / `unlink:{lavoro}:{seq}`. Stessa chiave e stesso `content_hash` = duplicato,
+  hash diverso = `EC_CHIAVE`. `save_daily_report_with_work` in **una** transazione: lock `lav:`, lock `rep:{id}`,
+  idempotenza su `report_save_requests` (hash di rapportino + elenco ordinato dei lavori), `save_daily_report` (id
+  definitivo letto dal risultato), collegamenti e scollegamenti con eventi, riga della richiesta; qualsiasi errore
+  annulla tutto. Un rapportino con lavori collegati non cambia cantiere e non si elimina (`guard_report_work_links`).
+  La disponibilità dei materiali dichiarati si controlla solo all'invio del rapportino (`submit_daily_report`).
+  La 0017 resta autonoma: senza la 0018 il client continua a usare `save_daily_report`. **Da fare in un pacchetto
+  successivo:** collegamento del client Supabase a queste RPC (lettura di `work_entries`, comandi in coda, foto su
+  Storage); oggi in modalità Supabase la sezione Lavori mostra «Disponibile a breve» e la demo usa lo specchio TS.
+- **Righe storiche del rapportino** (scaricate prima della 0017 con chiave non canonica, es. `:submit:`): restano
+  bloccate come prima (quantità e rimozione → `EC_STATO`); l'invio le salta.
 - **Chiavi non dirottabili.** Il client invia solo un UUID; il server verifica il formato e aggiunge il prefisso.
   Confronti esatti (le consegne e i ricevimenti usavano `LIKE`). In `_post_movement` una chiave esistente con
   articolo, quantità, tipo o magazzini diversi è `EC_CHIAVE`; identica restituisce il movimento esistente. Un

@@ -182,8 +182,11 @@ describe("Magazzino: persone di altri cantieri senza errori di validazione", () 
   it("consumo: con il nome di un operaio di un altro cantiere (dall'elenco)", () => {
     const { luca, squadra } = setup();
     expect(luca.employees.some((e) => e.id === EMP.paolo)).toBe(false);
-    expect(error(send(luca, op("consumo", { fromWarehouseId: squadra, siteId: SITE.capannone, employeeId: EMP.paolo }), USER.luca))).toBe("");
-    expect(error(send(luca, op("consumo", { fromWarehouseId: squadra, siteId: SITE.capannone, employeeId: "sconosciuto" }), USER.luca))).toMatch(/non trovato/);
+    // 0017: il capocantiere consuma solo a suo nome, e solo da temporanei di persone autorizzate sul cantiere.
+    // Paolo è assegnato al Condominio: la sua squadra non è ammessa per il Capannone, nemmeno con un nome dall'elenco.
+    expect(error(send(luca, op("consumo", { fromWarehouseId: squadra, siteId: SITE.capannone, employeeId: EMP.paolo }), USER.luca))).toMatch(/che hai usato tu/);
+    expect(error(send(luca, op("consumo", { fromWarehouseId: squadra, siteId: SITE.capannone, employeeId: "sconosciuto" }), USER.luca))).toMatch(/che hai usato tu/);
+    expect(error(send(luca, op("consumo", { fromWarehouseId: squadra, siteId: SITE.capannone }), USER.luca))).toMatch(/puoi usare solo/i);
   });
 
   it("rientro: dalla squadra con responsabile di un altro cantiere", () => {

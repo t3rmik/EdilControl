@@ -52,6 +52,8 @@ const errorOf = (res: { ok: boolean; error?: string }) => (res.ok ? "" : res.err
 // Chiusura dei residui
 // ---------------------------------------------------------------------------
 
+import { entrustToSite } from "./helpers/entrust";
+
 describe("Chiusura del residuo di una richiesta consegnata in parte", () => {
   let h: ReturnType<typeof harness>;
   let id = "";
@@ -251,7 +253,8 @@ describe("Regola unica di precisione per unità", () => {
       operationKey: "m",
     });
     expect(errorOf(manual)).toMatch(/un decimale/);
-    const consumption = h.run(registerConsumption, { values: { siteId: SITE.villa, warehouseId: WH.central, productId: cement, quantity: 1.5, note: "" }, operationKey: "c" }, USER.luca);
+    const villaWh = entrustToSite(h, SITE.villa, cement, 5);
+    const consumption = h.run(registerConsumption, { values: { siteId: SITE.villa, warehouseId: villaWh, productId: cement, quantity: 1.5, note: "" }, operationKey: "c" }, USER.luca);
     expect(errorOf(consumption)).toMatch(/numero intero/);
 
     const product = (unit: Unit, minStock: number) =>
@@ -283,10 +286,12 @@ describe("Regola unica di precisione per unità", () => {
     expect(h.run(saveReportDraft, { values: values(0.25, sand), photos: [] }, USER.luca).ok).toBe(true);
 
     const activity = h.db.activities.find((a) => a.title === "Muratura nuove partizioni interne")!;
+    // 0018: il lavoro usa solo materiale affidato al cantiere.
+    const workWh = entrustToSite(h, activity.siteId!, cement, 10);
     const work = (quantity: number) =>
       h.run(
         registerWork,
-        { activityId: activity.id, progress: 60, hours: 4, description: "Posa blocchi", materials: [{ productId: cement, quantity }], warehouseId: WH.central, photos: [], operationKey: `w-${quantity}` },
+        { activityId: activity.id, progress: 60, hours: 4, description: "Posa blocchi", materials: [{ productId: cement, quantity }], warehouseId: workWh, photos: [], operationKey: `w-${quantity}` },
         USER.giuseppe,
       );
     expect(errorOf(work(2.5))).toMatch(/numero intero/);
@@ -351,14 +356,18 @@ describe("Doppi scarichi: avvisi sui dati disponibili", () => {
     const itemId = h.db.materialRequests.find((r) => r.id === id)!.items[0].id;
     h.run(deliverRequest, { id, warehouseId: WH.central, lines: [{ itemId, quantity: 10 }], note: "", operationKey: "dd" });
 
+    // 0017: la consegna è un affidamento al magazzino del cantiere: sta in giacenza, non nel saldo «consegnato e non
+    // dichiarato» (che resta per le consegne storiche, scaricate direttamente al cantiere).
     const balance = siteDeliveredBalance(h.db, SITE.villa, cement);
-    expect(balance.unaccounted).toBe(before + 10);
-    expect(balance.lastDeliveryAt).not.toBeNull();
+    expect(balance.unaccounted).toBe(before);
+    expect(before).toBeGreaterThan(0);
+    const siteWh = h.db.warehouses.find((w) => w.kind === "cantiere" && w.siteId === SITE.villa && w.active)!.id;
+    expect(getStock(h.db, cement, siteWh)).toBe(10);
 
-    // Riga «Dal magazzino» nel rapportino: avviso. Una riga «Già presente» nello stesso rapportino riduce il saldo.
-    const lines = [{ id: "a", productId: cement, quantity: 10, source: "magazzino" as const, movementId: null }];
-    expect(deliveredNotDeclaredForLines(h.db, { siteId: SITE.villa, materials: lines }).get("a")?.unaccounted).toBe(before + 10);
-    const declared = [...lines, { id: "b", productId: cement, quantity: before + 10, source: "cantiere" as const, movementId: null }];
+    // Riga «Materiale affidato» nel rapportino: avviso sul saldo storico. Una riga «Già presente» lo riduce.
+    const lines = [{ id: "a", productId: cement, quantity: 10, source: "affidato" as const, movementId: null }];
+    expect(deliveredNotDeclaredForLines(h.db, { siteId: SITE.villa, materials: lines }).get("a")?.unaccounted).toBe(before);
+    const declared = [...lines, { id: "b", productId: cement, quantity: before, source: "cantiere" as const, movementId: null }];
     expect(deliveredNotDeclaredForLines(h.db, { siteId: SITE.villa, materials: declared }).has("a")).toBe(false);
 
     // Il servizio non blocca: i dati non dicono se è lo stesso materiale.
@@ -372,7 +381,7 @@ describe("Doppi scarichi: avvisi sui dati disponibili", () => {
           temperature: null,
           workers: [{ employeeId: EMP.giuseppe, hours: 8 }],
           works: [{ id: "w1", description: "Getto massetto", activityId: null, quantity: null, unit: "" }],
-          materials: [{ id: "a", productId: cement, quantity: 10, source: "magazzino", warehouseId: WH.central, movementId: null }],
+          materials: [{ id: "a", productId: cement, quantity: 10, source: "affidato", warehouseId: siteWh, employeeId: EMP.giuseppe, movementId: null }],
           problems: "",
           delays: "",
           incident: { occurred: false, description: "" },
@@ -391,7 +400,8 @@ describe("Doppi scarichi: avvisi sui dati disponibili", () => {
   it("scarichi fuori dalla richiesta dopo la sua data: segnalati prima della consegna", () => {
     const h = harness();
     expect(otherUnloadsSince(h.db, SITE.villa, sand, TODAY)).toBeNull();
-    h.run(registerConsumption, { values: { siteId: SITE.villa, warehouseId: WH.central, productId: sand, quantity: 0.5, note: "" }, operationKey: "cs" }, USER.luca);
+    const siteWh = entrustToSite(h, SITE.villa, sand, 1);
+    expect(h.run(registerConsumption, { values: { siteId: SITE.villa, warehouseId: siteWh, productId: sand, quantity: 0.5, note: "" }, operationKey: "cs" }, USER.luca).ok).toBe(true);
     expect(otherUnloadsSince(h.db, SITE.villa, sand, TODAY)).toEqual({ quantity: 0.5, count: 1 });
     expect(otherUnloadsSince(h.db, SITE.condominio, sand, TODAY)).toBeNull();
   });

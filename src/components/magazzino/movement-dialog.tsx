@@ -38,7 +38,7 @@ const SPEC: Record<MovementType, { from: boolean; to: boolean; site: boolean; su
   acquisto: { from: false, to: true, site: false, supplier: "optional", direction: "entrata", help: "Merce acquistata che entra in magazzino. Se arriva da un ordine, registra il ricevimento dalla pagina dell'ordine." },
   carico_iniziale: { from: false, to: true, site: false, supplier: "none", direction: "entrata", help: "Giacenza già presente da inserire, ad esempio all'inventario di apertura." },
   reso_cantiere: { from: false, to: true, site: true, supplier: "none", direction: "entrata", help: "Materiale non usato che rientra dal cantiere: al massimo quanto è uscito verso quel cantiere." },
-  scarico_cantiere: { from: true, to: false, site: true, supplier: "none", direction: "uscita", help: "Materiale che esce dal magazzino verso un cantiere." },
+  scarico_cantiere: { from: true, to: false, site: true, supplier: "none", direction: "uscita", help: "Non più ammesso dal magazzino fisso: affida prima il materiale, oppure usa «Affida e consuma»." },
   reso_fornitore: { from: true, to: false, site: false, supplier: "required", direction: "uscita", help: "Merce restituita al fornitore: esce dal magazzino." },
   trasferimento: { from: true, to: true, site: false, supplier: "none", direction: "spostamento", help: "La quantità esce da un magazzino ed entra nell'altro: il totale dell'impresa non cambia." },
   rettifica: { from: true, to: false, site: false, supplier: "none", direction: "correzione", help: "Correzione dopo un conteggio o un danno: indica il magazzino, il verso e la causale." },
@@ -333,7 +333,7 @@ export function MovementDialog({
                         {GROUPS.filter((g) => !singleWarehouse || !g.types.includes("trasferimento")).map((g) => (
                           <SelectGroup key={g.label}>
                             <SelectLabel>{g.label}</SelectLabel>
-                            {g.types.map((t) => <SelectItem key={t} value={t}>{MOVEMENT_TYPE[t].label}</SelectItem>)}
+                            {g.types.filter((t) => t !== "scarico_cantiere" || type === "scarico_cantiere").map((t) => <SelectItem key={t} value={t}>{MOVEMENT_TYPE[t].label}</SelectItem>)}
                           </SelectGroup>
                         ))}
                       </SelectContent>

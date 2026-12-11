@@ -15,7 +15,8 @@ import { EmptyState } from "@/components/shared/empty-state";
 import { PageHeader } from "@/components/shared/page-header";
 import { AccessDenied } from "@/components/shared/misc";
 import { registerWork, updateWorkEntry } from "@/features/worker/service";
-import { defaultWarehouse, selectableWarehouses, stockFromIndex, stockIndexOf } from "@/lib/domain/inventory";
+import { stockFromIndex, stockIndexOf } from "@/lib/domain/inventory";
+import { canConsumeFrom } from "@/lib/domain/allowed-sources";
 import { fitsUnitPrecision, precisionHint, quantityInputProps, unitDecimals } from "@/lib/domain/quantity";
 import { blobRepository } from "@/repositories/local/indexeddb-blob-repository";
 import { useActions, useCurrentUser, useDb, usePermission, useVisibleSiteIds } from "@/store/hooks";
@@ -88,10 +89,17 @@ export function WorkWizard() {
   const [hours, setHours] = useState(editing ? String(editing.hours) : "");
   const [usedMaterials, setUsedMaterials] = useState<boolean | null>(editing ? editing.materials.length > 0 : null);
   const [lines, setLines] = useState<MaterialLine[]>(() => (editing?.materials ?? []).map((m) => ({ key: uuid(), productId: m.productId, quantity: String(m.quantity) })));
-  // Solo magazzini permanenti attivi finché non ci sono le schermate per i temporanei.
-  const pickable = selectableWarehouses(db);
-  const mainWh = defaultWarehouse(db);
-  const [warehouseId, setWarehouseId] = useState(editing?.warehouseId ?? mainWh?.id ?? "");
+  // 0018: solo i magazzini ammessi nel contesto «lavoro» (furgone/squadra propri, magazzino del cantiere), come `_consume_allowed`.
+  const activitySiteId = db.activities.find((a) => a.id === activityId)?.siteId ?? null;
+  const pickable = useMemo(
+    () =>
+      activitySiteId
+        ? db.warehouses.filter((w) => canConsumeFrom(db, w.id, { siteId: activitySiteId, context: "lavoro", role: user.role, callerEmployeeId: user.employeeId }))
+        : [],
+    [db, activitySiteId, user.role, user.employeeId],
+  );
+  const [chosenWh, setWarehouseId] = useState(editing?.warehouseId ?? "");
+  const warehouseId = pickable.some((w) => w.id === chosenWh) ? chosenWh : (pickable[0]?.id ?? "");
   const [photos, setPhotos] = useState<PickedPhoto[]>(() =>
     (editing?.photoIds ?? []).flatMap((pid) => {
       const p = db.photos.find((x) => x.id === pid);
@@ -152,7 +160,7 @@ export function WorkWizard() {
         if (usedMaterials === null) return "Rispondi: hai usato materiali del magazzino?";
         if (!usedMaterials) return null;
         if (!filledLines.length) return "Aggiungi almeno un materiale, oppure rispondi «No».";
-        if (!warehouseId) return "Indica da quale magazzino hai preso il materiale.";
+        if (!warehouseId) return "Non hai materiale affidato su questo cantiere: chiedi al capocantiere un affidamento al tuo furgone o al magazzino del cantiere.";
         for (const l of filledLines) {
           const p = productOf(l.productId);
           const q = toNumber(l.quantity);
@@ -536,6 +544,7 @@ export function WorkWizard() {
                 <Button type="button" variant="outline" onClick={() => setLines([...lines, { key: uuid(), productId: "", quantity: "" }])}>
                   <Plus /> Aggiungi un altro materiale
                 </Button>
+                {pickable.length === 1 && <p className="text-sm text-muted-foreground">Preso da: {pickable[0].name}</p>}
                 {pickable.length > 1 && (
                   <div>
                     <p className="mb-1 text-sm font-medium">Preso da</p>

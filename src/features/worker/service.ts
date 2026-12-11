@@ -20,6 +20,7 @@ import { todayISO } from "@/lib/utils/dates";
 import { assertQuantity } from "@/lib/domain/quantity";
 import { updateActivityProgress } from "@/features/activities/service";
 import type { PhotoMeta } from "@/features/reports/service";
+import { canConsumeFrom } from "@/lib/domain/allowed-sources";
 
 /**
  * Operazioni semplici dell'operaio di cantiere.
@@ -128,6 +129,49 @@ function applyProgress(db: DemoDatabase, activity: Activity, progress: number, c
 
 const review = (ctx: ActionContext, action: WorkEntryReview["action"], note = ""): WorkEntryReview => ({ at: iso(ctx.now), userId: ctx.user.id, action, note });
 
+/**
+ * 0018: evento numerato della cronologia (come work_entry_events): seq = eventSeq + 1, chiave univoca.
+ * Le registrazioni precedenti alla 0018 partono dal numero di eventi già presenti.
+ */
+export function eventSeqOf(e: Pick<WorkEntry, "eventSeq" | "reviews">): number {
+  return e.eventSeq ?? e.reviews.filter((r) => r.action !== "vista").length;
+}
+export function withEvent(e: WorkEntry, ctx: ActionContext, action: WorkEntryReview["action"], key: string, hash: string, note = ""): WorkEntry {
+  const seq = eventSeqOf(e) + 1;
+  return { ...e, eventSeq: seq, reviews: [...e.reviews, { at: iso(ctx.now), userId: ctx.user.id, action, note, seq, key, hash }] };
+}
+/** Evento già registrato con la stessa chiave: stesso contenuto → vero (duplicato); diverso → errore. */
+function eventReplay(db: DemoDatabase, key: string, hash: string): boolean {
+  for (const w of db.workEntries) {
+    const ev = w.reviews.find((r) => r.key === key);
+    if (!ev) continue;
+    if (ev.hash !== hash) throw new DomainError("Questa operazione risulta già registrata con dati diversi: nulla è stato modificato.");
+    return true;
+  }
+  return false;
+}
+/** Contenuto normalizzato (stesso ordine e arrotondamenti del database). */
+function contentHash(c: { activityId?: ID; progress: number; hours: number; description: string; notes?: string; warehouseId: ID | null; materials: { productId: ID; quantity: number }[]; photoIds: ID[] }): string {
+  const lines = c.materials.filter((m) => m.productId);
+  return JSON.stringify({
+    activityId: c.activityId ?? null,
+    progress: Math.round(c.progress),
+    hours: Math.round(c.hours * 10) / 10,
+    description: c.description.trim(),
+    notes: (c.notes ?? "").trim(),
+    warehouseId: lines.length ? c.warehouseId : null,
+    materials: lines.map((m) => ({ productId: m.productId, quantity: roundQty(m.quantity) })).sort((a, b) => (a.productId < b.productId ? -1 : 1)),
+    photoIds: [...c.photoIds].sort(),
+  });
+}
+/** Il magazzino dei materiali dichiarati: ammesso nel contesto «lavoro» (come `_consume_allowed`). */
+function assertWorkWarehouse(db: DemoDatabase, ctx: ActionContext, siteId: ID, warehouseId: ID | null) {
+  if (!warehouseId) return;
+  if (!canConsumeFrom(db, warehouseId, { siteId, context: "lavoro", role: ctx.user.role, callerEmployeeId: ctx.user.employeeId })) {
+    throw new DomainError("Magazzino non ammesso: scegli il tuo furgone, la tua squadra o il magazzino del cantiere.");
+  }
+}
+
 function entrySummary(e: Pick<WorkEntry, "hours" | "materials" | "photoIds">): string {
   return [
     e.hours ? `${e.hours.toLocaleString("it-IT")} h` : "",
@@ -147,16 +191,26 @@ function entrySummary(e: Pick<WorkEntry, "hours" | "materials" | "photoIds">): s
  */
 export const registerWork: Action<WorkEntryInput, { id: ID; number: string; duplicate: boolean; photos: number }> = (db, input, ctx) =>
   guard(() => {
-    const dup = db.workEntries.find((w) => w.operationKey === input.operationKey && w.authorId === ctx.user.id);
-    if (dup) return ok(db, { id: dup.id, number: dup.number, duplicate: true as boolean, photos: 0 }, { duplicate: true });
+    // 0018: stessa chiave e stesso contenuto = duplicato; contenuto o autore diversi = errore (come register_work_entry).
+    const hash = contentHash({ ...input, photoIds: input.photos.map((p) => p.id) });
+    const dup = db.workEntries.find((w) => w.operationKey === input.operationKey);
+    if (dup) {
+      const dupHash = dup.contentHash ?? contentHash({ ...dup, progress: dup.progressAfter, photoIds: dup.photoIds });
+      if (dup.authorId !== ctx.user.id || dupHash !== hash) throw new DomainError("Questa operazione risulta già registrata con dati diversi: nulla è stato modificato.");
+      return ok(db, { id: dup.id, number: dup.number, duplicate: true as boolean, photos: 0 }, { duplicate: true });
+    }
+    if (ctx.user.role !== "operaio" && ctx.user.role !== "capocantiere") throw new DomainError("Il lavoro lo registra chi l'ha svolto (operaio o capocantiere).");
     if (!ctx.user.employeeId) throw new DomainError("Il tuo account non è collegato a una scheda dipendente: chiedi al titolare di collegarlo.");
     const activity = findOrThrow(db.activities, input.activityId, "Attività");
     assertSiteAccess(db, ctx.user, activity.siteId);
-    if (ctx.user.role === "operaio" && activity.assigneeId !== ctx.user.employeeId) {
-      throw new DomainError("Puoi registrare lavoro solo sulle attività assegnate a te.");
+    if (activity.assigneeId !== ctx.user.employeeId) throw new DomainError("Puoi registrare lavoro solo sulle attività assegnate a te.");
+    const me = db.employees.find((e) => e.id === ctx.user.employeeId);
+    if (me?.siteId !== activity.siteId && !db.sites.some((x) => x.id === activity.siteId && x.foremanId === ctx.user.employeeId)) {
+      throw new DomainError("Non sei assegnato a questo cantiere: chiedi al titolare di assegnarti.");
     }
     const { description, notes, lines, warehouseId } = validateContent(db, input);
     if (lines.length) assertCan(ctx.user, "inventory.consume");
+    assertWorkWarehouse(db, ctx, activity.siteId, warehouseId);
 
     const progressBefore = activity.progress;
     let next = applyProgress(db, activity, input.progress, ctx);
@@ -192,12 +246,14 @@ export const registerWork: Action<WorkEntryInput, { id: ID; number: string; dupl
       reviewedAt: null,
       reviewedBy: null,
       reportId: null,
-      reviews: [review(ctx, "inviata")],
+      reviews: [],
       operationKey: input.operationKey,
+      contentHash: hash,
+      eventSeq: 0,
       createdAt: now,
       updatedAt: now,
     };
-    next = { ...next, workEntries: [...next.workEntries, entry] };
+    next = { ...next, workEntries: [...next.workEntries, withEvent(entry, ctx, "inviata", `lav:${input.operationKey}`, hash)] };
     const site = findOrThrow(next.sites, activity.siteId, "Cantiere");
     next = addNotification(next, ctx, {
       type: "lavoro_registrato",
@@ -240,14 +296,18 @@ export const markWorkEntryViewed: Action<{ id: ID }> = (db, { id }, ctx) =>
  * Conferma la registrazione. Nessun movimento di magazzino e nessuna ora contabilizzata:
  * la registrazione confermata diventa solo utilizzabile nel rapportino giornaliero.
  */
-export const confirmWorkEntry: Action<{ id: ID; note?: string }> = (db, { id, note }, ctx) =>
+export const confirmWorkEntry: Action<{ id: ID; note?: string; operationKey?: string }> = (db, { id, note, operationKey }, ctx) =>
   guard(() => {
+    const text0 = (note ?? "").trim().slice(0, 500);
+    const key = operationKey ? `lavrev:${operationKey}` : `lavrev:${id}:${eventSeqOf(findOrThrow(db.workEntries, id, "Registrazione")) + 1}`;
+    const hash = JSON.stringify({ id, action: "conferma", note: text0 });
+    if (operationKey && eventReplay(db, key, hash)) return ok(db, undefined, { duplicate: true });
     const entry = findOrThrow(db.workEntries, id, "Registrazione");
     assertReviewer(db, ctx, entry);
     if (entry.status !== "da_verificare") throw new DomainError(entry.status === "verificato" ? "Il lavoro è già confermato." : "Il lavoro è in attesa di correzione da parte dell'operaio.");
     const text = (note ?? "").trim().slice(0, 500);
     const now = iso(ctx.now);
-    let next = saveEntry(db, {
+    let next = saveEntry(db, withEvent({
       ...entry,
       status: "verificato",
       viewedAt: entry.viewedAt ?? now,
@@ -255,15 +315,17 @@ export const confirmWorkEntry: Action<{ id: ID; note?: string }> = (db, { id, no
       reviewedAt: now,
       reviewedBy: ctx.user.id,
       correctionReason: "",
-      reviews: [...entry.reviews, review(ctx, "confermata", text)],
       updatedAt: now,
-    });
+    }, ctx, "confermata", key, hash, text));
     next = addAudit(next, ctx, { action: "lavoro.confermato", entityType: "work_entry", entityId: id, summary: `Confermato il lavoro ${entry.number} di ${userName(db, entry.authorId)}` });
     return ok(next, undefined);
   });
 
-export const requestWorkEntryCorrection: Action<{ id: ID; reason: string }> = (db, { id, reason }, ctx) =>
+export const requestWorkEntryCorrection: Action<{ id: ID; reason: string; operationKey?: string }> = (db, { id, reason, operationKey }, ctx) =>
   guard(() => {
+    const key = operationKey ? `lavrev:${operationKey}` : `lavrev:${id}:${eventSeqOf(findOrThrow(db.workEntries, id, "Registrazione")) + 1}`;
+    const hash = JSON.stringify({ id, action: "correzione", note: reason.trim() });
+    if (operationKey && eventReplay(db, key, hash)) return ok(db, undefined, { duplicate: true });
     const entry = findOrThrow(db.workEntries, id, "Registrazione");
     assertReviewer(db, ctx, entry);
     const text = reason.trim();
@@ -272,7 +334,7 @@ export const requestWorkEntryCorrection: Action<{ id: ID; reason: string }> = (d
     if (entry.reportId) throw new DomainError("Il lavoro è già usato in un rapportino: toglilo prima dal rapportino.");
     if (entry.status === "da_correggere") throw new DomainError("La correzione è già stata richiesta.");
     const now = iso(ctx.now);
-    let next = saveEntry(db, {
+    let next = saveEntry(db, withEvent({
       ...entry,
       status: "da_correggere",
       correctionReason: text,
@@ -280,9 +342,8 @@ export const requestWorkEntryCorrection: Action<{ id: ID; reason: string }> = (d
       viewedBy: entry.viewedBy ?? ctx.user.id,
       reviewedAt: now,
       reviewedBy: ctx.user.id,
-      reviews: [...entry.reviews, review(ctx, "correzione_richiesta", text)],
       updatedAt: now,
-    });
+    }, ctx, "correzione_richiesta", key, hash, text));
     next = addAudit(next, ctx, { action: "lavoro.correzione_richiesta", entityType: "work_entry", entityId: id, summary: `Chiesta una correzione del lavoro ${entry.number}: ${text}` });
     return ok(next, undefined);
   });
@@ -292,16 +353,25 @@ export const requestWorkEntryCorrection: Action<{ id: ID; reason: string }> = (d
  * Restituisce gli id delle foto tolte (da cancellare dallo storage del browser).
  */
 export const updateWorkEntry: Action<
-  { id: ID; progress: number } & EntryContent & { photos: PhotoMeta[] },
+  { id: ID; progress: number } & EntryContent & { photos: PhotoMeta[]; operationKey?: string },
   { removedPhotoIds: ID[] }
 > = (db, input, ctx) =>
   guard(() => {
-    const entry = findOrThrow(db.workEntries, input.id, "Registrazione");
+    const hash = JSON.stringify({ id: input.id, content: contentHash({ ...input, photoIds: input.photos.map((p) => p.id) }) });
+    const entry0 = findOrThrow(db.workEntries, input.id, "Registrazione");
+    const key = input.operationKey ? `lavmod:${input.operationKey}` : `lavmod:${input.id}:${eventSeqOf(entry0) + 1}`;
+    if (input.operationKey && eventReplay(db, key, hash)) return ok(db, { removedPhotoIds: [] }, { duplicate: true });
+    const entry = entry0;
     if (entry.authorId !== ctx.user.id) throw new DomainError("Puoi correggere solo i lavori che hai registrato tu.");
-    if (entry.status !== "da_correggere") throw new DomainError("Puoi modificare il lavoro solo se il capocantiere ti ha chiesto una correzione.");
+    // 0018: correggibile da «da verificare» o «da correggere», finché non è usato in un rapportino.
+    if (entry.reportId) throw new DomainError("Il lavoro è già usato in un rapportino: non si modifica più.");
+    if (entry.status !== "da_correggere" && entry.status !== "da_verificare") {
+      throw new DomainError("Il lavoro è già confermato: chiedi al capocantiere di rimandarlo in correzione.");
+    }
     assertSiteAccess(db, ctx.user, entry.siteId);
     const { description, notes, lines, warehouseId } = validateContent(db, input);
     if (lines.length) assertCan(ctx.user, "inventory.consume");
+    assertWorkWarehouse(db, ctx, entry.siteId, warehouseId);
     const activity = findOrThrow(db.activities, entry.activityId, "Attività");
     let next = applyProgress(db, activity, input.progress, ctx);
 
@@ -327,9 +397,9 @@ export const updateWorkEntry: Action<
       status: "da_verificare",
       viewedAt: null,
       viewedBy: null,
-      reviews: [...entry.reviews, review(ctx, "corretta")],
       updatedAt: now,
     });
+    next = saveEntry(next, withEvent(next.workEntries.find((w) => w.id === entry.id)!, ctx, "corretta", key, hash));
     next = addNotification(next, ctx, {
       type: "lavoro_registrato",
       title: `Lavoro corretto ${entry.number}`,

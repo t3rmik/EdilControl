@@ -18,6 +18,7 @@ import {
 } from "@/lib/domain/core";
 import { REQUEST_AWAITING_DELIVERY, REQUEST_CLOSABLE, applyMovements, requestItemResidual } from "@/lib/domain/inventory";
 import { assertQuantity } from "@/lib/domain/quantity";
+import { ensureSiteWarehouse } from "@/features/inventory/temporary";
 import { parseInput } from "@/lib/domain/parse";
 import { can } from "@/lib/permissions";
 import { toISODate } from "@/lib/utils/dates";
@@ -228,15 +229,21 @@ export const deliverRequest: Action<
       // Il residuo esclude le quantità già chiuse: ciò che è stato chiuso non si consegna più.
       if (roundQty(l.quantity) > requestItemResidual(item)) throw new DomainError("La quantità consegnata supera il residuo ancora da consegnare.");
     }
+    // 0017: la consegna è un affidamento al magazzino del cantiere (creato se manca, responsabile il
+    // capocantiere); il consumo lo registra poi il rapportino da lì. Nessuno scarico diretto dal fisso.
+    const siteWh = ensureSiteWarehouse(db, req.siteId, ctx);
+    const responsible = siteWh.db.warehouses.find((w) => w.id === siteWh.id)?.responsibleEmployeeId ?? null;
     const res = applyMovements(
-      db,
+      siteWh.db,
       lines.map((l) => {
         const item = req.items.find((it) => it.id === l.itemId)!;
         return {
           productId: item.productId,
           quantity: l.quantity,
-          type: "scarico_cantiere" as const,
+          type: "affidamento" as const,
           fromWarehouseId: input.warehouseId,
+          toWarehouseId: siteWh.id,
+          employeeId: responsible,
           siteId: req.siteId,
           reason: `Consegna richiesta ${req.number}`,
           documentRef: req.number,

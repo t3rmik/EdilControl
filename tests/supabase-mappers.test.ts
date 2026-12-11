@@ -23,6 +23,8 @@ function normalize(db: DemoDatabase): DemoDatabase {
     productCategories: byId(db.productCategories),
     // 0011: la disponibilità è una colonna generata dal server (attivo / assente / non_attivo).
     employees: db.employees.map((e) => ({ ...e, availability: availabilityFromStatus(e.status!) })),
+    // 0017: chi ha usato il materiale della riga; le righe del seed non lo indicano (null dal database).
+    dailyReports: db.dailyReports.map((r) => ({ ...r, materials: r.materials.map((l) => ({ ...l, employeeId: l.employeeId ?? null })) })),
   };
 }
 

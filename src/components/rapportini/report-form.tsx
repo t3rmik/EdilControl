@@ -31,8 +31,10 @@ import {
 } from "@/features/reports/work-entry-import";
 import { deliveredNotDeclaredForLines, directUnloadOverlaps } from "@/features/reports/direct-unload-check";
 import { blobRepository } from "@/repositories/local/indexeddb-blob-repository";
-import { useActions, useDb, useVisibleSiteIds } from "@/store/hooks";
-import { defaultWarehouse, selectableWarehouses, stockFromIndex, stockIndexOf } from "@/lib/domain/inventory";
+import { useActions, useCurrentUser, useDb, useVisibleSiteIds } from "@/store/hooks";
+import { appStore } from "@/store/app-store";
+import type { MaterialSource } from "@/lib/domain/allowed-sources";
+import { knownEmployee } from "@/lib/domain/people";
 import { MATERIAL_SOURCE, UNIT, WEATHER } from "@/config/labels";
 import { todayISO } from "@/lib/utils/dates";
 import { formatDate, formatQty } from "@/lib/utils/format";
@@ -104,9 +106,7 @@ export function ReportForm({
   correction?: ReportCorrection;
 }) {
   const db = useDb();
-  // Solo magazzini permanenti attivi finché non ci sono le schermate per i temporanei.
-  const pickable = selectableWarehouses(db);
-  const firstWh = defaultWarehouse(db)?.id ?? null;
+  const me = useCurrentUser();
   const router = useRouter();
   const visible = useVisibleSiteIds();
   const { runAsync, pending } = useActions();
@@ -167,7 +167,6 @@ export function ReportForm({
   const incidentOccurred = useWatch({ control, name: "incident.occurred" });
   const reportDate = useWatch({ control, name: "date" });
 
-  const stock = useMemo(() => stockIndexOf({ movements: db.movements, stockLevels: db.stockLevels }), [db.movements, db.stockLevels]);
   const activeEmployees = db.employees.filter((e) => availabilityOf(e) !== "non_attivo");
   const crew = activeEmployees.filter((e) => e.siteId === siteId);
   // Personale leggibile e, in prestito, le persone di altri cantieri dall'elenco dei nomi (modalità Supabase).
@@ -189,6 +188,28 @@ export function ReportForm({
     () => deliveredNotDeclaredForLines(db, { siteId, reportId: reportId ?? null, materials: watchedMaterials ?? [] }),
     [db, siteId, reportId, watchedMaterials],
   );
+  // Magazzini temporanei ammessi per questo rapportino (0017): mai un magazzino fisso.
+  const [sources, setSources] = useState<MaterialSource[]>([]);
+  const workerKey = (watchedWorkers ?? []).map((w) => w.employeeId).join(",");
+  useEffect(() => {
+    if (!siteId) return;
+    let alive = true;
+    const authorId = report?.authorId ?? me.id;
+    const workersNow = workerKey ? workerKey.split(",").filter(Boolean).map((employeeId) => ({ employeeId, hours: 0 })) : [];
+    appStore
+      .materialSources(siteId, { id: reportId ?? "nuovo", siteId, authorId, workers: workersNow }, Boolean(reportId))
+      .then((rows) => alive && setSources(rows))
+      .catch(() => alive && setSources([]));
+    return () => {
+      alive = false;
+    };
+  }, [siteId, reportId, report?.authorId, me.id, workerKey, db.movements]);
+  const sourceWarehouses = [...new Map(sources.map((x) => [x.warehouseId, x])).values()];
+  const availableIn = (wh: string | null | undefined, pid: string | null | undefined) =>
+    wh && pid ? (sources.find((x) => x.warehouseId === wh && x.productId === pid)?.available ?? 0) : null;
+  const authorEmployee = report ? db.users.find((u) => u.id === report.authorId)?.employeeId ?? null : me.employeeId;
+  const usedByOptions = [...new Set([...(watchedWorkers ?? []).map((w) => w.employeeId).filter(Boolean), ...(authorEmployee ? [authorEmployee] : [])])]
+    .map((id) => ({ id, name: knownEmployee(db, id)?.name ?? "Persona" }));
   const siteLocked = postedIds.size > 0;
 
   const linkedOnSite = (site: string) => linkedIds.filter((id) => db.workEntries.find((w) => w.id === id)?.siteId === site);
@@ -511,27 +532,37 @@ export function ReportForm({
 
       <FormSection
         title="4. Materiali utilizzati"
-        description="«Dal magazzino»: all'invio viene registrato lo scarico verso questo cantiere e la giacenza diminuisce. «Già presente in cantiere»: materiale consegnato in precedenza; resta solo come informazione, senza movimenti di magazzino."
+        description="«Materiale affidato»: dal furgone, dalla squadra o dal magazzino del cantiere; all'invio viene registrato il consumo con chi l'ha usato. «Già presente in cantiere»: solo informazione, senza movimenti. Dal magazzino fisso non si preleva più: serve prima un affidamento."
       >
         {materials.fields.length === 0 && <p className="text-sm text-muted-foreground">Nessun materiale indicato.</p>}
+        {sourceWarehouses.length === 0 && (
+          <InlineNote tone="info">Nessun materiale affidato disponibile per questo cantiere: chiedi al titolare un affidamento (al furgone, alla squadra o al magazzino del cantiere).</InlineNote>
+        )}
         <ul className="grid grid-cols-1 gap-3">
           {materials.fields.map((f, i) => {
             const line = watchedMaterials?.[i];
             const locked = postedIds.has(f.id) || postedIds.has(line?.id ?? "");
             const already = posted.get(line?.id ?? "")?.net ?? 0;
             const product = db.products.find((p) => p.id === line?.productId);
-            const available = line?.productId && line.warehouseId ? stockFromIndex(stock, line.productId, line.warehouseId) : null;
+            const available = line?.source === "affidato" ? availableIn(line.warehouseId, line.productId) : null;
             const delta = Number.isFinite(line?.quantity) ? (line?.quantity ?? 0) - already : 0;
-            const over = line?.source === "magazzino" && available !== null && delta > available;
+            const over = line?.source === "affidato" && available !== null && delta > available;
+            const legacy = line?.source === "magazzino";
+            const lockedWh = locked ? db.warehouses.find((w) => w.id === line?.warehouseId)?.name ?? "magazzino" : null;
             return (
               <li key={f.id} className={cn("grid grid-cols-1 gap-2 rounded-md border p-3", locked ? "bg-muted/40" : "bg-muted/20")}>
                 {locked && (
                   <p className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
-                    <Lock className="size-3.5" /> Già scaricati {product ? formatQty(already, product.unit) : already}: prodotto e magazzino sono bloccati. Se cambi la quantità, all&apos;invio la differenza sarà registrata come rettifica tracciabile.
+                    <Lock className="size-3.5" /> Già scaricati {product ? formatQty(already, product.unit) : already} da {lockedWh}: articolo, magazzino e persona sono bloccati. Se cambi la quantità o togli la riga, all&apos;invio la differenza sarà registrata come rettifica tracciabile.
+                  </p>
+                )}
+                {legacy && !locked && (
+                  <p role="alert" className="flex items-start gap-1.5 text-xs font-medium text-danger">
+                    <TriangleAlert className="mt-px size-3.5 shrink-0" /> Prelievo diretto dal magazzino fisso: non è più ammesso. Sostituisci la riga con materiale affidato prima di inviare.
                   </p>
                 )}
                 <div className="flex items-start gap-2">
-                  <div className="flex-1">
+                  <div className="min-w-0 flex-1">
                     <Controller
                       control={control}
                       name={`materials.${i}.productId`}
@@ -555,43 +586,54 @@ export function ReportForm({
                     name={`materials.${i}.source`}
                     render={({ field }) => (
                       <div className="grid grid-cols-2 gap-1 rounded-md border bg-white p-0.5" role="radiogroup" aria-label="Provenienza">
-                        {(["magazzino", "cantiere"] as const).map((s) => (
+                        {(["affidato", "cantiere"] as const).map((src) => (
                           <button
-                            key={s}
+                            key={src}
                             type="button"
                             role="radio"
-                            aria-checked={field.value === s}
+                            aria-checked={field.value === src}
                             disabled={locked}
                             onClick={() => {
-                              field.onChange(s);
-                              if (s === "magazzino" && !getValues(`materials.${i}.warehouseId`)) setValue(`materials.${i}.warehouseId`, firstWh);
+                              field.onChange(src);
+                              if (src === "cantiere") {
+                                setValue(`materials.${i}.warehouseId`, null);
+                                setValue(`materials.${i}.employeeId`, null);
+                              } else if (!getValues(`materials.${i}.warehouseId`) || legacy) {
+                                setValue(`materials.${i}.warehouseId`, sourceWarehouses[0]?.warehouseId ?? null);
+                              }
                             }}
-                            className={cn("rounded px-2 py-1.5 text-xs font-medium disabled:opacity-60", field.value === s ? "bg-navy text-white" : "text-muted-foreground hover:bg-muted")}
+                            className={cn("min-h-9 rounded px-2 py-1.5 text-xs font-medium disabled:opacity-60", field.value === src ? "bg-navy text-white" : "text-muted-foreground hover:bg-muted")}
                           >
-                            {s === "magazzino" ? "Dal magazzino" : MATERIAL_SOURCE.cantiere}
+                            {src === "affidato" ? "Affidato" : MATERIAL_SOURCE.cantiere}
                           </button>
                         ))}
                       </div>
                     )}
                   />
-                  {line?.source === "magazzino" ? (
+                  {line?.source === "affidato" && !locked ? (
                     <Controller
                       control={control}
                       name={`materials.${i}.warehouseId`}
                       render={({ field }) => (
-                        <Select value={field.value ?? undefined} onValueChange={field.onChange} disabled={locked}>
-                          <SelectTrigger className="col-span-2 w-full sm:col-span-1" aria-label="Magazzino di prelievo"><SelectValue placeholder="Magazzino" /></SelectTrigger>
+                        <Select value={field.value ?? undefined} onValueChange={field.onChange}>
+                          <SelectTrigger className="col-span-2 w-full sm:col-span-1" aria-label="Da dove arriva"><SelectValue placeholder="Furgone, squadra o cantiere" /></SelectTrigger>
                           <SelectContent>
-                            {pickable.map((w) => <SelectItem key={w.id} value={w.id}>{w.name}</SelectItem>)}
+                            {sourceWarehouses.map((w) => (
+                              <SelectItem key={w.warehouseId} value={w.warehouseId}>
+                                {w.warehouseName}{w.responsibleName ? ` · ${w.responsibleName}` : ""}
+                              </SelectItem>
+                            ))}
                           </SelectContent>
                         </Select>
                       )}
                     />
                   ) : (
-                    <p className="col-span-2 self-center text-xs text-muted-foreground sm:col-span-1">Nessun movimento di magazzino</p>
+                    <p className="col-span-2 self-center text-xs text-muted-foreground sm:col-span-1">
+                      {line?.source === "cantiere" ? "Nessun movimento di magazzino" : lockedWh ?? (legacy ? "Magazzino fisso" : "")}
+                    </p>
                   )}
                 </div>
-                {!locked && line?.source === "magazzino" && product && (unloadOverlaps.has(line.id) || deliveredOpen.has(line.id)) && (
+                {!locked && (line?.source === "affidato" || line?.source === "magazzino") && product && (unloadOverlaps.has(line.id) || deliveredOpen.has(line.id)) && (
                   <div role="status" className="flex flex-col gap-2 rounded-md border border-l-[3px] border-l-amber bg-white px-3 py-2 text-xs sm:flex-row sm:items-center">
                     <p className="flex min-w-0 flex-1 gap-1.5">
                       <TriangleAlert className="mt-px size-3.5 shrink-0 text-warning" aria-hidden />
@@ -608,7 +650,7 @@ export function ReportForm({
                             {deliveredOpen.get(line.id)!.lastDeliveryAt ? ` (ultima consegna il ${formatDate(deliveredOpen.get(line.id)!.lastDeliveryAt!)})` : ""} non ancora indicati come usati nei rapportini.{" "}
                           </>
                         )}
-                        Se è lo stesso materiale, indicalo come «Già presente in cantiere»; se l&apos;hai preso davvero dal magazzino, lascia la riga così.
+                        Se è lo stesso materiale, indicalo come «Già presente in cantiere»; se l&apos;hai preso davvero dal materiale affidato, lascia la riga così.
                       </span>
                     </p>
                     <Button
@@ -622,11 +664,34 @@ export function ReportForm({
                     </Button>
                   </div>
                 )}
-                {line?.source === "magazzino" && product && available !== null && (
+                {line?.source === "affidato" && (
+                  <Controller
+                    control={control}
+                    name={`materials.${i}.employeeId`}
+                    render={({ field }) => (
+                      <Field label="Chi l'ha usato" htmlFor={`m-emp-${i}`}>
+                        <Select value={field.value ?? undefined} onValueChange={field.onChange} disabled={locked}>
+                          <SelectTrigger id={`m-emp-${i}`} className="w-full"><SelectValue placeholder="Scegli tra i presenti" /></SelectTrigger>
+                          <SelectContent>
+                            {(locked && field.value && !usedByOptions.some((o) => o.id === field.value)
+                              ? [...usedByOptions, { id: field.value, name: knownEmployee(db, field.value)?.name ?? "Persona" }]
+                              : usedByOptions
+                            ).map((o) => <SelectItem key={o.id} value={o.id}>{o.name}</SelectItem>)}
+                          </SelectContent>
+                        </Select>
+                      </Field>
+                    )}
+                  />
+                )}
+                {line?.source === "affidato" && product && available !== null && !locked && (
                   <p className={cn("text-xs", over ? "font-medium text-danger" : "text-muted-foreground")}>
-                    Disponibile in magazzino: {formatQty(available, product.unit)}
-                    {locked && delta !== 0 ? ` — rettifica all'invio: ${delta > 0 ? "scarico aggiuntivo di" : "reso di"} ${formatQty(Math.abs(delta), product.unit)}` : ""}
-                    {over ? " — quantità superiore alla giacenza: riducila per poter inviare il rapportino." : ""}
+                    Disponibile: {formatQty(available, product.unit)}
+                    {over ? " — quantità superiore alla disponibilità: riducila per poter inviare il rapportino." : ""}
+                  </p>
+                )}
+                {locked && product && delta !== 0 && (
+                  <p className="text-xs text-muted-foreground">
+                    Rettifica all&apos;invio: {delta > 0 ? "consumo aggiuntivo di" : "reso di"} {formatQty(Math.abs(delta), product.unit)}
                   </p>
                 )}
               </li>
@@ -637,7 +702,12 @@ export function ReportForm({
           <Button
             type="button"
             variant="outline"
-            onClick={() => materials.append({ id: uuid(), productId: "", quantity: Number.NaN, source: "magazzino", warehouseId: firstWh, movementId: null }, { shouldFocus: false })}
+            onClick={() =>
+              materials.append(
+                { id: uuid(), productId: "", quantity: Number.NaN, source: "affidato", warehouseId: sourceWarehouses[0]?.warehouseId ?? null, employeeId: authorEmployee ?? usedByOptions[0]?.id ?? null, movementId: null },
+                { shouldFocus: false },
+              )
+            }
           >
             <Plus /> Aggiungi materiale
           </Button>

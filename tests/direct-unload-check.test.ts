@@ -9,12 +9,14 @@ import { registerConsumption } from "@/features/inventory/service";
 import { saveReportDraft, submitReport } from "@/features/reports/service";
 import { directUnloadOverlaps } from "@/features/reports/direct-unload-check";
 import type { ReportInput } from "@/lib/validation/schemas";
-import { EMP, SITE, USER, WH, p } from "@/lib/seed/ids";
+import { EMP, SITE, USER, p } from "@/lib/seed/ids";
+import { entrustToSite } from "./helpers/entrust";
 
 /**
  * Avviso di possibile doppio scarico tra «Materiale usato» e rapportino.
  * Scenario: il capocantiere scarica 4 sacchi di cemento con «Materiale usato» e poi
  * compila il rapportino dello stesso giorno sullo stesso cantiere.
+ * 0017: il materiale si consuma solo dopo l'affidamento al magazzino del cantiere; la riga del rapportino è «affidato».
  */
 
 const NOW = new Date("2026-12-03T10:00:00");
@@ -39,12 +41,15 @@ function harness() {
   };
 }
 
+let villaWh = "";
+let capWh = "";
 const line = (over: Partial<ReportMaterialLine> = {}): ReportMaterialLine => ({
   id: `mat-${++counter}`,
   productId: CEMENTO,
   quantity: 4,
-  source: "magazzino",
-  warehouseId: WH.central,
+  source: "affidato",
+  warehouseId: villaWh,
+  employeeId: EMP.giuseppe,
   movementId: null,
   ...over,
 });
@@ -71,7 +76,7 @@ describe("Avviso di possibile doppio scarico con «Materiale usato»", () => {
     const res = h.run(
       registerConsumption,
       {
-        values: { siteId: over.siteId ?? SITE.villa, warehouseId: WH.central, productId: over.productId ?? CEMENTO, quantity: over.quantity ?? 4, note: "" },
+        values: { siteId: over.siteId ?? SITE.villa, warehouseId: over.siteId === SITE.capannone ? capWh : villaWh, productId: over.productId ?? CEMENTO, quantity: over.quantity ?? 4, note: "" },
         operationKey: `cons-${++counter}`,
       },
       USER.luca,
@@ -82,6 +87,9 @@ describe("Avviso di possibile doppio scarico con «Materiale usato»", () => {
 
   beforeEach(() => {
     h = harness();
+    villaWh = entrustToSite(h, SITE.villa, CEMENTO, 20);
+    entrustToSite(h, SITE.villa, SABBIA, 10);
+    capWh = entrustToSite(h, SITE.capannone, CEMENTO, 10);
   });
 
   it("nessun avviso senza scarichi «Materiale usato» nello stesso giorno (dati demo)", () => {
@@ -90,7 +98,7 @@ describe("Avviso di possibile doppio scarico con «Materiale usato»", () => {
     expect(directUnloadOverlaps(h.db, { siteId: SITE.villa, date: TODAY, materials: [line()] }).size).toBe(0);
   });
 
-  it("segnala la riga «Dal magazzino» con stesso prodotto, cantiere e giorno", () => {
+  it("segnala la riga «Materiale affidato» con stesso prodotto, cantiere e giorno", () => {
     consume();
     const l = line();
     const res = directUnloadOverlaps(h.db, { siteId: SITE.villa, date: TODAY, materials: [l] });
@@ -116,7 +124,7 @@ describe("Avviso di possibile doppio scarico con «Materiale usato»", () => {
   it("nessun falso avviso per un cantiere diverso", () => {
     consume({ siteId: SITE.capannone });
     expect(directUnloadOverlaps(h.db, { siteId: SITE.villa, date: TODAY, materials: [line()] }).size).toBe(0);
-    expect(directUnloadOverlaps(h.db, { siteId: SITE.capannone, date: TODAY, materials: [line()] }).size).toBe(1);
+    expect(directUnloadOverlaps(h.db, { siteId: SITE.capannone, date: TODAY, materials: [line({ warehouseId: capWh })] }).size).toBe(1);
   });
 
   it("nessun falso avviso per date diverse, anche a cavallo della mezzanotte", () => {
@@ -151,10 +159,10 @@ describe("Avviso di possibile doppio scarico con «Materiale usato»", () => {
   });
 
   it("con «Già presente in cantiere» l'invio del rapportino non genera un secondo movimento", () => {
-    const stock0 = getStock(h.db, CEMENTO, WH.central);
+    const stock0 = getStock(h.db, CEMENTO, villaWh);
     consume();
     const afterConsumption = h.db.movements.length;
-    expect(getStock(h.db, CEMENTO, WH.central)).toBe(stock0 - 4);
+    expect(getStock(h.db, CEMENTO, villaWh)).toBe(stock0 - 4);
 
     // Riga inizialmente «Dal magazzino»: l'avviso compare; l'utente sceglie «Già presente in cantiere».
     const l = line();
@@ -169,17 +177,23 @@ describe("Avviso di possibile doppio scarico con «Materiale usato»", () => {
     expect(sent.ok).toBe(true);
     if (sent.ok) expect(sent.value.movements).toBe(0);
     expect(h.db.movements.length).toBe(afterConsumption);
-    expect(getStock(h.db, CEMENTO, WH.central)).toBe(stock0 - 4);
+    expect(getStock(h.db, CEMENTO, villaWh)).toBe(stock0 - 4);
   });
 
-  it("se l'utente lascia «Dal magazzino» il comportamento resta quello attuale (secondo scarico)", () => {
-    const stock0 = getStock(h.db, CEMENTO, WH.central);
+  it("se l'utente lascia «Materiale affidato» il comportamento resta quello attuale (secondo scarico)", () => {
+    const stock0 = getStock(h.db, CEMENTO, villaWh);
     consume();
     const saved = h.run(saveReportDraft, { values: reportValues([line()]), photos: [] }, USER.luca);
     expect(saved.ok).toBe(true);
     if (!saved.ok) return;
     expect(h.run(submitReport, { id: saved.value.id }, USER.luca).ok).toBe(true);
-    expect(getStock(h.db, CEMENTO, WH.central)).toBe(stock0 - 8);
+    expect(getStock(h.db, CEMENTO, villaWh)).toBe(stock0 - 8);
+  });
+
+  it("le righe storiche «Dal magazzino» non ancora scaricate restano segnalate", () => {
+    consume();
+    const l = line({ source: "magazzino", warehouseId: null, employeeId: null });
+    expect(directUnloadOverlaps(h.db, { siteId: SITE.villa, date: TODAY, materials: [l] }).has(l.id)).toBe(true);
   });
 
   it("il form del rapportino usa il controllo e cambia la provenienza solo su azione esplicita", () => {

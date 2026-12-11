@@ -1,4 +1,5 @@
-import type { DailyReport, DemoDatabase, ID, PhotoRecord } from "@/types/domain";
+import { eventSeqOf, withEvent } from "@/features/worker/service";
+import type { DailyReport, DemoDatabase, ID, PhotoRecord, ReportMaterialLine, ReportReturnRegularization } from "@/types/domain";
 import { reportDraftSchema, reportSchema, type ReportInput } from "@/lib/validation/schemas";
 import {
   type Action,
@@ -16,10 +17,12 @@ import {
   replaceById,
   userName,
 } from "@/lib/domain/core";
-import { applyMovements, type MovementDraft } from "@/lib/domain/inventory";
+import { applyMovements, isPermanentWarehouse, type MovementDraft } from "@/lib/domain/inventory";
 import { parseInput } from "@/lib/domain/parse";
 import { assertQuantity } from "@/lib/domain/quantity";
 import { availabilityOf, knownEmployee } from "@/lib/domain/people";
+import { canConsumeFrom, reportScope } from "@/lib/domain/allowed-sources";
+import { formatQty } from "@/lib/utils/format";
 
 /** Metadati di una foto allegata nel form (il file è già in IndexedDB). */
 export interface PhotoMeta {
@@ -49,7 +52,12 @@ const lineKey = (reportId: ID, lineId: ID) => `report:${reportId}:line:${lineId}
 
 export interface PostedLine {
   productId: ID;
+  /** Magazzino d'origine del primo scarico (dove torna un reso di rettifica). */
   warehouseId: ID;
+  /** Chi ha usato il materiale, dal primo scarico (`null` per gli scarichi precedenti alla migrazione 0017). */
+  employeeId: ID | null;
+  /** Primo scarico della riga (chiave `report:{rapportino}:line:{riga}`); `null` se manca (dati incoerenti). */
+  baseId: ID | null;
   /** Quantità netta scaricata finora (scarichi − resi di rettifica). */
   net: number;
   /** Numero di movimenti già registrati per la riga (primo scarico + rettifiche). */
@@ -59,25 +67,63 @@ export interface PostedLine {
 /**
  * Quantità già movimentate per ogni riga materiali di un rapportino, ricavate dai
  * movimenti di magazzino (unica fonte di verità): primo scarico più eventuali rettifiche.
+ * Come `_report_line_state` (SQL): chiave esatta `report:{r}:line:{l}` oppure `…:rettifica:{n}`, mai un
+ * confronto parziale; articolo, origine e persona vengono dal primo scarico.
  */
 export function postedLines(db: DemoDatabase, reportId: ID): Map<ID, PostedLine> {
   const out = new Map<ID, PostedLine>();
   const prefix = `report:${reportId}:line:`;
   for (const m of db.movements) {
+    if (m.sourceType !== "rapportino" || m.sourceId !== reportId) continue;
     if (!m.operationKey.startsWith(prefix)) continue;
-    const lineId = m.operationKey.slice(prefix.length).split(":")[0];
+    const rest = m.operationKey.slice(prefix.length);
+    const lineId = rest.split(":")[0];
+    // Solo le due forme esatte: primo scarico o rettifica numerata.
+    if (!lineId || (rest !== lineId && !rest.startsWith(`${lineId}:rettifica:`))) continue;
     const sign = m.type === "reso_cantiere" ? -1 : 1;
-    const cur = out.get(lineId) ?? {
-      productId: m.productId,
-      warehouseId: (m.fromWarehouseId ?? m.toWarehouseId) as ID,
-      net: 0,
-      count: 0,
-    };
+    const cur = out.get(lineId) ?? { productId: m.productId, warehouseId: (m.fromWarehouseId ?? m.toWarehouseId) as ID, employeeId: null, baseId: null, net: 0, count: 0 };
+    if (rest === lineId) {
+      cur.baseId = m.id;
+      cur.productId = m.productId;
+      cur.warehouseId = (m.fromWarehouseId ?? m.toWarehouseId) as ID;
+      cur.employeeId = m.employeeId ?? null;
+    }
     cur.net = Math.round((cur.net + sign * m.quantity) * 1000) / 1000;
     cur.count += 1;
     out.set(lineId, cur);
   }
   return out;
+}
+
+/** Righe che scaricano dal magazzino all'invio: materiale affidato e righe storiche «dal magazzino». */
+const stockLine = (m: Pick<ReportMaterialLine, "source">) => m.source === "affidato" || m.source === "magazzino";
+
+/** Persone che possono comparire come «chi ha usato» in una riga: presenti del rapportino e il suo autore. */
+function reportPeople(db: DemoDatabase, report: Pick<DailyReport, "workers" | "authorId">): Set<ID> {
+  const out = new Set(report.workers.map((w) => w.employeeId));
+  const author = db.users.find((u) => u.id === report.authorId);
+  if (author?.employeeId) out.add(author.employeeId);
+  return out;
+}
+
+/**
+ * Nella modalità Supabase alcuni magazzini temporanei ammessi (la squadra di un presente, il furgone di un collega)
+ * possono non essere leggibili: per quelle righe decide il server (`save_daily_report`, `submit_daily_report`).
+ */
+const serverDecides = (db: DemoDatabase, warehouseId: ID | null | undefined) =>
+  db.stockLevels !== undefined && !!warehouseId && !db.warehouses.some((w) => w.id === warehouseId);
+
+/** Righe del modulo normalizzate come le salva il server. */
+function normalizedMaterials(v: ReportInput["materials"], previous: ReportMaterialLine[]): ReportMaterialLine[] {
+  return v.map((m) => ({
+    id: m.id,
+    productId: m.productId,
+    quantity: m.quantity,
+    source: m.source,
+    warehouseId: stockLine(m) ? m.warehouseId : null,
+    employeeId: m.source === "affidato" ? (m.employeeId ?? null) : null,
+    movementId: previous.find((c) => c.id === m.id)?.movementId ?? null,
+  }));
 }
 
 /**
@@ -101,17 +147,78 @@ function linkWorkEntries(db: DemoDatabase, report: DailyReport, ids: ID[], ctx: 
   }
   const now = iso(ctx.now);
   const keep = new Set(wanted);
+  // 0018: eventi numerati con chiavi link:{lavoro}:{seq} / unlink:{lavoro}:{seq}; collegamento già in atto = nessun evento.
   const workEntries = db.workEntries.map((w) => {
     if (keep.has(w.id) && w.reportId !== report.id) {
-      return { ...w, reportId: report.id, updatedAt: now, reviews: [...w.reviews, { at: now, userId: ctx.user.id, action: "usata_nel_rapportino" as const, note: report.number }] };
+      const seq = eventSeqOf(w) + 1;
+      return withEvent({ ...w, reportId: report.id, updatedAt: now }, ctx, "usata_nel_rapportino", `link:${w.id}:${seq}`, `link:${w.id}:${report.id}`, report.number);
     }
     if (!keep.has(w.id) && w.reportId === report.id) {
-      return { ...w, reportId: null, updatedAt: now, reviews: [...w.reviews, { at: now, userId: ctx.user.id, action: "scollegata_dal_rapportino" as const, note: report.number }] };
+      const seq = eventSeqOf(w) + 1;
+      return withEvent({ ...w, reportId: null, updatedAt: now }, ctx, "scollegata_dal_rapportino", `unlink:${w.id}:${seq}`, `unlink:${w.id}:${report.id}`, report.number);
     }
     return w;
   });
   const linked = { ...report, workEntryIds: wanted };
   return { ...db, workEntries, dailyReports: replaceById(db.dailyReports, linked) };
+}
+
+const LEGACY_LINE_MESSAGE =
+  "Una riga scaricata prima dell'aggiornamento del magazzino non si modifica e non si toglie più: per una correzione avvisa il titolare.";
+
+/**
+ * Riga storica: scaricata con una chiave precedente alla migrazione 0017 (i dati dimostrativi usano
+ * `report:{r}:submit:{n}`). Il registro non la collega alla riga, quindi resta bloccata come prima
+ * (come `_report_line_legacy`). Movimento non leggibile (modalità Supabase): decide il server.
+ */
+function isLegacyLine(db: DemoDatabase, reportId: ID, line: Pick<ReportMaterialLine, "id" | "movementId">): boolean {
+  const mv = line.movementId ? db.movements.find((m) => m.id === line.movementId) : undefined;
+  return !!mv && mv.operationKey !== lineKey(reportId, line.id);
+}
+
+/**
+ * Regole delle righe materiali al salvataggio (come `save_daily_report`, migrazione 0017):
+ * - di una riga già scaricata cambiano solo quantità o presenza: articolo, origine, magazzino e persona restano
+ *   quelli dello scarico (per cambiarli si toglie la riga e se ne aggiunge una nuova);
+ * - una riga «affidato» nuova o cambiata indica il magazzino temporaneo ammesso per QUESTO rapportino e chi ha
+ *   usato il materiale, tra i presenti o l'autore;
+ * - le righe storiche «dal magazzino» si salvano senza perdite: l'invio le rifiuta.
+ */
+function assertMaterialLines(
+  db: DemoDatabase,
+  ctx: ActionContext,
+  report: Pick<DailyReport, "id" | "siteId" | "authorId" | "workers" | "materials">,
+  previous: ReportMaterialLine[],
+): void {
+  const people = reportPeople(db, report);
+  const seen = new Set<ID>();
+  for (const old of previous) {
+    if (old.movementId && !report.materials.some((m) => m.id === old.id) && isLegacyLine(db, report.id, old)) {
+      throw new DomainError(LEGACY_LINE_MESSAGE);
+    }
+  }
+  for (const m of report.materials) {
+    if (seen.has(m.id)) throw new DomainError("Una riga materiale compare due volte.");
+    seen.add(m.id);
+    const old = previous.find((c) => c.id === m.id);
+    if (old?.movementId) {
+      if (old.productId !== m.productId || old.source !== m.source || (old.warehouseId ?? null) !== (m.warehouseId ?? null) || (old.employeeId ?? null) !== (m.employeeId ?? null)) {
+        throw new DomainError("Di un materiale già scaricato si può cambiare solo la quantità: articolo, magazzino e persona restano quelli dello scarico. Per cambiarli togli la riga e aggiungine una nuova.");
+      }
+      if (old.quantity !== m.quantity && isLegacyLine(db, report.id, old)) throw new DomainError(LEGACY_LINE_MESSAGE);
+      continue;
+    }
+    if (m.source !== "affidato") continue;
+    const unchanged = old?.source === "affidato" && old.productId === m.productId && old.warehouseId === m.warehouseId && (old.employeeId ?? null) === (m.employeeId ?? null);
+    if (unchanged) continue;
+    if (!m.warehouseId) throw new DomainError("Indica da quale furgone, squadra o magazzino di cantiere arriva il materiale.");
+    if (!m.employeeId) throw new DomainError("Indica chi ha usato il materiale.");
+    if (!people.has(m.employeeId)) throw new DomainError("Chi ha usato il materiale deve essere tra i presenti del rapportino.");
+    if (serverDecides(db, m.warehouseId)) continue;
+    if (!canConsumeFrom(db, m.warehouseId, reportScope(ctx.user, report))) {
+      throw new DomainError("Magazzino non ammesso per questo rapportino: scegli un furgone, una squadra o il magazzino del cantiere delle persone presenti.");
+    }
+  }
 }
 
 /**
@@ -160,37 +267,31 @@ export const saveReportDraft: Action<
     if (id) {
       const current = findOrThrow(db.dailyReports, id, "Rapportino");
       ensureEditable(db, current, ctx.user);
-      if (current.siteId !== v.siteId && current.materials.some((m) => m.movementId)) {
+      // Anche i movimenti di righe già tolte bloccano il cambio di cantiere (come `report_has_movements`).
+      if (current.siteId !== v.siteId && (current.materials.some((m) => m.movementId) || postedLines(db, current.id).size > 0)) {
         throw new DomainError("Il cantiere non può essere cambiato: alcuni materiali sono già stati scaricati.");
       }
-      // Delle righe già movimentate si può cambiare solo la quantità (o rimuoverle)
-      for (const posted of current.materials.filter((m) => m.movementId)) {
-        const same = v.materials.find((m) => m.id === posted.id);
-        if (same && (same.productId !== posted.productId || same.source !== posted.source || same.warehouseId !== posted.warehouseId)) {
-          throw new DomainError("Di un materiale già scaricato si può modificare solo la quantità: prodotto e magazzino restano quelli dello scarico.");
-        }
+      // 0018 (guard_report_work_links): con lavori collegati il cantiere non cambia, nemmeno scollegandoli nello stesso salvataggio.
+      if (current.siteId !== v.siteId && db.workEntries.some((w) => w.reportId === current.id)) {
+        throw new DomainError("Il cantiere non può essere cambiato: il rapportino ha lavori degli operai collegati. Scollegali e salva, poi cambia cantiere.");
       }
-      report = {
-        ...current,
-        ...v,
-        materials: v.materials.map((m) => ({
-          ...m,
-          warehouseId: m.source === "magazzino" ? m.warehouseId : null,
-          movementId: current.materials.find((c) => c.id === m.id)?.movementId ?? null,
-        })),
-        photoIds: photos.map((p) => p.id),
-        updatedAt: now,
-      };
+      const materials = normalizedMaterials(v.materials, current.materials);
+      assertMaterialLines(db, ctx, { ...current, ...v, materials }, current.materials);
+      report = { ...current, ...v, materials, photoIds: photos.map((p) => p.id), updatedAt: now };
       next = { ...next, dailyReports: replaceById(next.dailyReports, report) };
     } else {
       let number: string;
       [next, number] = nextNumber(next, "rap", "RAP", ctx.now);
-      report = {
+      const draft = {
         id: newId ?? ctx.newId(),
         number,
         ...v,
-        materials: v.materials.map((m) => ({ ...m, warehouseId: m.source === "magazzino" ? m.warehouseId : null, movementId: null })),
+        materials: normalizedMaterials(v.materials, []).map((m) => ({ ...m, movementId: null })),
         authorId: ctx.user.id,
+      };
+      assertMaterialLines(db, ctx, draft, []);
+      report = {
+        ...draft,
         photoIds: photos.map((p) => p.id),
         status: "bozza",
         rejectionReason: "",
@@ -269,11 +370,11 @@ export const submitReport: Action<{ id: ID }, { movements: number; corrections: 
     const site = findOrThrow(db.sites, report.siteId, "Cantiere");
     for (const m of report.materials) assertQuantity(m.quantity, findOrThrow(db.products, m.productId, "Prodotto"), { what: "La quantità usata" });
 
-    const stock = report.materials.filter((m) => m.source === "magazzino");
-    for (const m of stock) if (!m.warehouseId) throw new DomainError("Indica il magazzino di prelievo per ogni materiale.");
-
-    // Confronto con quanto già scaricato: si registra solo la differenza.
+    // Confronto con quanto già scaricato: si registra solo la differenza (come `submit_daily_report`, 0017).
     const posted = postedLines(db, report.id);
+    const people = reportPeople(db, report);
+    const scope = reportScope(ctx.user, report);
+    const productName = (pid: ID) => db.products.find((p) => p.id === pid)?.name ?? "Articolo";
     const drafts: MovementDraft[] = [];
     const base = {
       siteId: report.siteId,
@@ -281,22 +382,66 @@ export const submitReport: Action<{ id: ID }, { movements: number; corrections: 
       sourceType: "rapportino" as const,
       sourceId: report.id,
     };
-    const wanted = new Map(stock.map((m) => [m.id, m]));
+    const wanted = new Map(report.materials.filter(stockLine).map((m) => [m.id, m]));
     for (const lineId of new Set([...wanted.keys(), ...posted.keys()])) {
       const line = wanted.get(lineId);
       const prev = posted.get(lineId);
-      const delta = Math.round(((line?.quantity ?? 0) - (prev?.net ?? 0)) * 1000) / 1000;
-      if (delta === 0) continue;
       if (!prev) {
-        drafts.push({ ...base, productId: line!.productId, quantity: delta, type: "scarico_cantiere", fromWarehouseId: line!.warehouseId, reason: `Materiali da rapportino ${report.number}`, operationKey: lineKey(report.id, lineId) });
+        // Primo scarico della riga: solo da materiale affidato, ammesso per questo rapportino.
+        const name = productName(line!.productId);
+        if (line!.movementId) {
+          // Riga storica già scaricata da questo rapportino (chiave precedente alla 0017): nulla da fare.
+          const mv = db.movements.find((m) => m.id === line!.movementId);
+          if (!mv && db.stockLevels !== undefined) continue;
+          if (mv && mv.sourceType === "rapportino" && mv.sourceId === report.id) continue;
+          throw new DomainError(`«${name}»: la riga risulta collegata a un movimento che non le appartiene. Ricarica il rapportino.`);
+        }
+        if (line!.source === "magazzino") {
+          throw new DomainError(`«${name}»: il prelievo diretto da un magazzino fisso non è più ammesso. Sostituisci la riga con materiale affidato (furgone, squadra o magazzino del cantiere).`);
+        }
+        if (!line!.warehouseId) throw new DomainError(`«${name}»: indica da quale furgone, squadra o magazzino di cantiere arriva il materiale.`);
+        if (serverDecides(db, line!.warehouseId)) continue;
+        const wh = db.warehouses.find((w) => w.id === line!.warehouseId);
+        if (!wh) throw new DomainError(`«${name}»: magazzino non valido.`);
+        if (!wh.active) throw new DomainError(`${wh.name} è chiuso: scegli un altro magazzino per «${name}».`);
+        if (!canConsumeFrom(db, wh.id, scope)) throw new DomainError(`«${name}»: ${wh.name} non è tra i magazzini ammessi per questo rapportino.`);
+        if (!line!.employeeId || !people.has(line!.employeeId)) throw new DomainError(`«${name}»: chi ha usato il materiale deve essere tra i presenti del rapportino.`);
+        drafts.push({ ...base, productId: line!.productId, quantity: line!.quantity, type: "scarico_cantiere", fromWarehouseId: wh.id, employeeId: line!.employeeId, reason: `Materiali da rapportino ${report.number}`, operationKey: lineKey(report.id, lineId) });
         continue;
       }
+      // Riga già registrata: articolo, origine e persona SOLO dai movimenti immutabili.
+      const name = productName(prev.productId);
+      if (!prev.baseId) throw new DomainError("Movimenti di una riga del rapportino incoerenti: contatta il titolare.");
+      if (line && (line.productId !== prev.productId || (line.warehouseId ?? null) !== prev.warehouseId || (line.employeeId ?? null) !== prev.employeeId || (line.movementId ?? null) !== prev.baseId)) {
+        throw new DomainError(`«${name}»: la riga non corrisponde più al suo scarico. Toglila e aggiungine una nuova.`);
+      }
+      const delta = Math.round(((line?.quantity ?? 0) - prev.net) * 1000) / 1000;
+      if (delta === 0) continue;
+      if (serverDecides(db, prev.warehouseId)) continue;
+      const wh = db.warehouses.find((w) => w.id === prev.warehouseId);
+      if (!wh) throw new DomainError(`«${name}»: magazzino d'origine non trovato.`);
       const key = `${lineKey(report.id, lineId)}:rettifica:${prev.count}`;
-      drafts.push(
-        delta > 0
-          ? { ...base, productId: prev.productId, quantity: delta, type: "scarico_cantiere", fromWarehouseId: prev.warehouseId, reason: `Rettifica rapportino ${report.number}: +${delta}`, operationKey: key }
-          : { ...base, productId: prev.productId, quantity: -delta, type: "reso_cantiere", toWarehouseId: prev.warehouseId, reason: `Rettifica rapportino ${report.number}: reso di ${-delta}`, operationKey: key },
-      );
+      if (delta > 0) {
+        if (isPermanentWarehouse(wh)) {
+          throw new DomainError(`«${name}» era stato prelevato da ${wh.name} (magazzino fisso): per usarne di più aggiungi una riga di materiale affidato.`);
+        }
+        if (!wh.active) throw new DomainError(`${wh.name}, da cui era uscito «${name}», è chiuso: per usarne di più aggiungi una riga da un magazzino aperto.`);
+        if (!canConsumeFrom(db, wh.id, scope)) {
+          throw new DomainError(`«${name}»: ${wh.name} non è più tra i magazzini ammessi per questo rapportino. Aggiungi una riga da un magazzino ammesso.`);
+        }
+        if (!prev.employeeId || !people.has(prev.employeeId)) {
+          throw new DomainError(`«${name}»: chi lo aveva usato non è più tra i presenti. Aggiungi una riga nuova indicando chi ha usato il materiale.`);
+        }
+        drafts.push({ ...base, productId: prev.productId, quantity: delta, type: "scarico_cantiere", fromWarehouseId: wh.id, employeeId: prev.employeeId, reason: `Rettifica rapportino ${report.number}: +${delta}`, operationKey: key });
+      } else {
+        if (!wh.active) {
+          const product = db.products.find((p) => p.id === prev.productId);
+          throw new DomainError(
+            `${wh.name}, da cui era uscito «${name}», è chiuso: il reso di ${product ? formatQty(-delta, product.unit) : -delta} non si può registrare. Avvisa il titolare: dalla scheda del rapportino userà «Regolarizza reso».`,
+          );
+        }
+        drafts.push({ ...base, productId: prev.productId, quantity: -delta, type: "reso_cantiere", toWarehouseId: wh.id, employeeId: prev.employeeId, reason: `Rettifica rapportino ${report.number}: reso di ${-delta}`, operationKey: key });
+      }
     }
 
     const res = applyMovements(db, drafts, ctx);
@@ -340,6 +485,114 @@ export const submitReport: Action<{ id: ID }, { movements: number; corrections: 
       });
     }
     return ok(next, { movements: res.value.created.length - corrections, corrections });
+  });
+
+/** Riga con un reso bloccato dall'origine chiusa: quantità da regolarizzare e magazzino d'origine. */
+export interface PendingReturn {
+  lineId: ID;
+  productId: ID;
+  quantity: number;
+  originWarehouseId: ID;
+  employeeId: ID | null;
+}
+
+/**
+ * Resi del rapportino che l'invio non può registrare perché il magazzino d'origine è chiuso (solo bozza o
+ * respinto). Li regolarizza il titolare con `regularizeReportReturn`.
+ */
+export function pendingReturns(db: DemoDatabase, report: DailyReport): PendingReturn[] {
+  if (!EDITABLE.includes(report.status)) return [];
+  const out: PendingReturn[] = [];
+  for (const [lineId, prev] of postedLines(db, report.id)) {
+    if (!prev.baseId) continue;
+    const line = report.materials.find((m) => m.id === lineId && stockLine(m));
+    const delta = Math.round(((line?.quantity ?? 0) - prev.net) * 1000) / 1000;
+    if (delta >= 0) continue;
+    const origin = db.warehouses.find((w) => w.id === prev.warehouseId);
+    if (!origin || origin.active) continue;
+    out.push({ lineId, productId: prev.productId, quantity: -delta, originWarehouseId: prev.warehouseId, employeeId: prev.employeeId });
+  }
+  return out;
+}
+
+/**
+ * «Regolarizza reso» (solo titolare, come `regularize_report_return`): il magazzino d'origine di una riga è
+ * chiuso, quindi il reso calcolato dai movimenti va verso un magazzino aperto scelto dal titolare, con il motivo.
+ * Articolo, quantità e utilizzatore vengono dal registro; la chiave del movimento è quella dell'invio
+ * (`…:rettifica:{n}`): il reinvio successivo trova il netto allineato e non registra un secondo reso.
+ * Stessa chiave e stesso contenuto = duplicato; contenuto diverso = errore.
+ */
+export const regularizeReportReturn: Action<
+  { reportId: ID; lineId: ID; toWarehouseId: ID; quantity: number; reason: string; operationKey: string },
+  { movementId: ID; quantity: number; duplicate: boolean }
+> = (db, input, ctx) =>
+  guard(() => {
+    if (ctx.user.role !== "admin") throw new DomainError("Solo il titolare regolarizza i resi.");
+    const reason = input.reason.trim().slice(0, 500);
+    if (reason.length < 5) throw new DomainError("Scrivi il motivo della regolarizzazione (almeno 5 caratteri).");
+    const key = `regolarizza:${input.operationKey}`;
+    const previous = (db.reportReturnRegularizations ?? []).find((x) => x.operationKey === key);
+    if (previous) {
+      if (previous.reportId === input.reportId && previous.lineId === input.lineId && previous.toWarehouseId === input.toWarehouseId && previous.quantity === input.quantity && previous.reason === reason) {
+        return ok(db, { movementId: previous.movementId, quantity: previous.quantity, duplicate: true as boolean }, { duplicate: true });
+      }
+      throw new DomainError("Questa regolarizzazione risulta già registrata con dati diversi: nulla è stato modificato.");
+    }
+    const report = findOrThrow(db.dailyReports, input.reportId, "Rapportino");
+    if (!EDITABLE.includes(report.status)) throw new DomainError("Il rapportino è già stato inviato: nulla da regolarizzare.");
+    const prev = postedLines(db, report.id).get(input.lineId);
+    if (!prev || !prev.baseId) throw new DomainError("La riga non ha scarichi registrati: nulla da regolarizzare.");
+    const line = report.materials.find((m) => m.id === input.lineId && stockLine(m));
+    const delta = Math.round(((line?.quantity ?? 0) - prev.net) * 1000) / 1000;
+    if (delta >= 0) throw new DomainError("Per questa riga non c'è un reso da regolarizzare.");
+    const origin = findOrThrow(db.warehouses, prev.warehouseId, "Magazzino");
+    if (origin.active) throw new DomainError(`${origin.name} è aperto: il reso si registra con l'invio del rapportino.`);
+    if (input.quantity !== -delta) throw new DomainError(`La quantità da regolarizzare è ${-delta}, non ${input.quantity}: ricarica la pagina.`);
+    const to = db.warehouses.find((w) => w.id === input.toWarehouseId);
+    if (!to) throw new DomainError("Magazzino di destinazione non valido.");
+    if (!to.active) throw new DomainError(`${to.name} è chiuso: scegli un magazzino aperto.`);
+    const res = applyMovements(
+      db,
+      [
+        {
+          productId: prev.productId,
+          quantity: -delta,
+          type: "reso_cantiere",
+          toWarehouseId: to.id,
+          siteId: report.siteId,
+          employeeId: prev.employeeId,
+          reason: `Regolarizzazione reso: ${reason}`,
+          documentRef: report.number,
+          sourceType: "rapportino",
+          sourceId: report.id,
+          operationKey: `${lineKey(report.id, input.lineId)}:rettifica:${prev.count}`,
+        },
+      ],
+      ctx,
+    );
+    if (!res.ok) return res;
+    const mv = res.value.created[0] ?? res.value.skipped[0];
+    const entry: ReportReturnRegularization = {
+      operationKey: key,
+      reportId: report.id,
+      lineId: input.lineId,
+      movementId: mv.id,
+      fromWarehouseId: origin.id,
+      toWarehouseId: to.id,
+      quantity: -delta,
+      reason,
+      userId: ctx.user.id,
+      createdAt: iso(ctx.now),
+    };
+    let next: DemoDatabase = { ...res.db, reportReturnRegularizations: [...(res.db.reportReturnRegularizations ?? []), entry] };
+    const product = db.products.find((p) => p.id === prev.productId);
+    next = addAudit(next, ctx, {
+      action: "rapportino.regolarizzazione_reso",
+      entityType: "daily_report",
+      entityId: report.id,
+      summary: `Rapportino ${report.number}: reso di ${product ? formatQty(-delta, product.unit) : -delta} ${product?.name ?? ""} verso ${to.name} (origine chiusa ${origin.name}). Motivo: ${reason}`,
+    });
+    return ok(next, { movementId: mv.id, quantity: -delta, duplicate: false });
   });
 
 export const takeReportInReview: Action<{ id: ID }> = (db, { id }, ctx) =>
@@ -408,16 +661,14 @@ export const deleteReportDraft: Action<{ id: ID }, { removedPhotoIds: ID[] }> = 
     const report = findOrThrow(db.dailyReports, id, "Rapportino");
     if (report.status !== "bozza") throw new DomainError("Si possono eliminare solo i rapportini in bozza.");
     if (report.materials.some((m) => m.movementId)) throw new DomainError("Impossibile eliminare: il rapportino ha movimenti di magazzino collegati.");
+    // 0018: come il database (guard_report_work_links), i lavori collegati si tolgono prima di eliminare.
+    if (db.workEntries.some((w) => w.reportId === id)) throw new DomainError("Il rapportino ha lavori degli operai collegati: toglili prima di eliminarlo.");
     ensureEditable(db, report, ctx.user);
     const removedPhotoIds = db.photos.filter((p) => p.reportId === id).map((p) => p.id);
     let next: DemoDatabase = {
       ...db,
       dailyReports: db.dailyReports.filter((r) => r.id !== id),
       photos: db.photos.filter((p) => p.reportId !== id),
-      // Le registrazioni degli operai tornano disponibili per un altro rapportino
-      workEntries: db.workEntries.map((w) =>
-        w.reportId === id ? { ...w, reportId: null, updatedAt: iso(ctx.now), reviews: [...w.reviews, { at: iso(ctx.now), userId: ctx.user.id, action: "scollegata_dal_rapportino" as const, note: report.number }] } : w,
-      ),
     };
     next = addAudit(next, ctx, { action: "rapportino.eliminato", entityType: "daily_report", entityId: id, summary: `Eliminata la bozza ${report.number}` });
     return ok(next, { removedPhotoIds });

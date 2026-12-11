@@ -13,7 +13,8 @@ import { importInitialInventory } from "@/features/inventory/import-csv";
 import { createProductCategory } from "@/features/inventory/categories";
 import { registerStockCount } from "@/features/inventory/temporary";
 import { closeWarehouse, createWarehouse, setWarehouseResponsible } from "@/features/inventory/warehouses";
-import { stockCountPayload, warehousePayload } from "@/store/remote-commands";
+import { assignConsumePayload, stockCountPayload, warehousePayload } from "@/store/remote-commands";
+import { entrustToSite } from "./helpers/entrust";
 
 const db = createDemoDatabase(new Date("2026-12-10T08:00:00Z"));
 const product = db.products.find((p) => p.active)!;
@@ -128,11 +129,18 @@ describe("Payload delle scritture verso Supabase", () => {
   });
 
   it("lista bianca: solo magazzino, ubicazioni e rapportino", () => {
-    expect(REMOTE_COMMANDS.size).toBe(17);
+    // 0017: + «Affida e consuma» (in coda) e «Regolarizza reso» (solo online).
+    expect(REMOTE_COMMANDS.size).toBe(19);
     for (const a of [createProduct, updateProduct, registerManualMovement, registerConsumption, saveReportDraft, submitReport] as Action<never, unknown>[]) {
       expect(remoteCommandFor(a)).not.toBeNull();
     }
     expect(remoteCommandFor(approveRequest)).toBeNull();
+  });
+
+  it("«Affida e consuma» multi-riga: una sola chiave, tutte le righe in un'unica chiamata", () => {
+    const p = assignConsumePayload({ fromWarehouseId: mainWh.id, toWarehouseId: null, siteId: site.id, employeeId: "e1", reason: "Prova", note: "", documentRef: "", lines: [{ productId: "a", quantity: 2 }, { productId: "b", quantity: 1.5 }] }, KEY);
+    expect(p).toMatchObject({ operation_key: KEY, to_warehouse_id: null, employee_id: "e1", lines: [{ product_id: "a", quantity: 2 }, { product_id: "b", quantity: 1.5 }] });
+    expect(p).not.toHaveProperty("user_id");
   });
 
   it("errori di permesso e duplicati senza codice EC_*: messaggi comprensibili", () => {
@@ -173,18 +181,25 @@ describe("Comandi della coda offline", () => {
 
   it("in coda: consumo, movimento manuale, operazione, conta, salvataggio e invio del rapportino; il resto solo online", () => {
     const queued = [...REMOTE_COMMANDS.values()].filter((c) => c.queue).map((c) => c.name).sort();
-    expect(queued).toEqual(["reports.save", "reports.submit", "stock.consumption", "stock.count", "stock.manual", "stock.operation"]);
-    expect(Object.keys(QUEUED_COMMANDS).sort()).toEqual(["register_stock_count", "register_stock_movement", "register_stock_operation", "save_daily_report", "submit_daily_report"]);
+    expect(queued).toEqual(["reports.save", "reports.submit", "stock.assign_consume", "stock.consumption", "stock.count", "stock.manual", "stock.operation"]);
+    expect(Object.keys(QUEUED_COMMANDS).sort()).toEqual(["assign_and_consume", "register_stock_count", "register_stock_movement", "register_stock_operation", "save_daily_report", "submit_daily_report"]);
   });
 
   it("consumo: register_stock_movement con la stessa chiave e l'ora di registrazione del telefono, senza costi né autore", () => {
     const key = "3c0f4c1e-2b7a-4b8e-9f00-0a1b2c3d4e5f";
-    const input = { values: { siteId: site.id, warehouseId: mainWh.id, productId: product.id, quantity: 1, note: "" }, operationKey: key };
+    // 0017: si consuma dal materiale affidato al magazzino del cantiere; il titolare indica chi l'ha usato.
+    let cdb = db;
+    entrustToSite({ get db() { return cdb; }, run: (a, i, u) => { const r = a(cdb, i, { user: cdb.users.find((x) => x.id === (u ?? qAdmin.id))!, now: new Date(), newId: () => crypto.randomUUID() }); if (r.ok) cdb = r.db; return r; } }, site.id, product.id, 2);
+    const siteWh = cdb.warehouses.find((w) => w.kind === "cantiere" && w.siteId === site.id && w.active)!;
+    const used = cdb.employees.find((e) => e.status === "attivo")!;
+    const input = { values: { siteId: site.id, warehouseId: siteWh.id, productId: product.id, quantity: 1, note: "", employeeId: used.id }, operationKey: key };
     const cmd = remoteCommandFor(registerConsumption)!;
-    const ctx = ctxFor(registerConsumption, input);
+    const local = registerConsumption(cdb, input, { user: qAdmin, now: new Date(), newId: () => crypto.randomUUID() });
+    if (!local.ok) throw new Error(local.error);
+    const ctx = { input, local: { db: local.db, value: local.value }, before: cdb, user: qAdmin };
     const call = cmd.queue!.build({ ...ctx, operationKey: key, clientRecordedAt: "2026-12-10T06:45:00.000Z" });
     expect(call.command).toBe("register_stock_movement");
-    expect(call.payload).toMatchObject({ mode: "consumo", operation_key: key, client_recorded_at: "2026-12-10T06:45:00.000Z" });
+    expect(call.payload).toMatchObject({ mode: "consumo", operation_key: key, client_recorded_at: "2026-12-10T06:45:00.000Z", employee_id: used.id, from_warehouse_id: siteWh.id });
     for (const k of ["unit_cost", "user_id", "occurred_at"]) expect(call.payload).not.toHaveProperty(k);
     expect(call.summary).toMatch(new RegExp(`Consumo · .*${product.name}.*${site.name}`));
     expect(call.group).toBeNull();

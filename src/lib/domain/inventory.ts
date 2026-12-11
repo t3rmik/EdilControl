@@ -238,7 +238,17 @@ export function validateDraftStructure(db: DemoDatabase, d: MovementDraft): void
   switch (d.type) {
     case "carico_iniziale":
     case "acquisto":
+      permanent(toWh, "la destinazione");
+      break;
     case "reso_cantiere":
+      // Il reso di una rettifica del rapportino torna al magazzino d'origine dello scarico, anche temporaneo
+      // (come `_post_movement` della migrazione 0017); un magazzino di cantiere solo dal suo cantiere.
+      if (d.sourceType === "rapportino" && toWh && isTemporaryWarehouse(toWh)) {
+        if (toWh.kind === "cantiere" && toWh.siteId !== d.siteId) {
+          throw new DomainError(`${label}: il materiale torna in ${toWh.name} solo dal suo cantiere.`);
+        }
+        break;
+      }
       permanent(toWh, "la destinazione");
       break;
     case "reso_fornitore":

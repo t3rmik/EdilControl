@@ -1,4 +1,4 @@
-import type { DemoDatabase, DemoUser, ID } from "@/types/domain";
+import type { DailyReport, DemoDatabase, DemoUser, ID } from "@/types/domain";
 import type { Action, ActionResult } from "@/lib/domain/core";
 import type { LoadResult } from "@/repositories/interfaces";
 import { createDemoDatabase } from "@/lib/seed/demo-seed";
@@ -56,6 +56,8 @@ export const QUICK_REFRESH_MS = 30_000;
 export const FULL_REFRESH_MS = 60_000;
 
 /** Repository remoto (Supabase): lettura completa, aggiornamenti e scritture. */
+import { consumptionScope, materialSources as materialSourcesOf, reportScope, type MaterialSource } from "@/lib/domain/allowed-sources";
+
 export interface RemoteRepository {
   load(): Promise<LoadResult>;
   /** `tables`: con `rapido`, rilegge anche queste tabelle (dopo una scrittura). */
@@ -515,6 +517,34 @@ export class AppStore {
     });
     this.writing = { key, promise };
     return promise;
+  }
+
+  /**
+   * Magazzini temporanei e giacenze da cui si può prendere materiale per un cantiere (pacchetto 7). Con `report`
+   * il contesto è il rapportino (i suoi presenti e il suo autore). Demo: calcolati in locale; Supabase: dalla RPC
+   * `report_material_sources`, che già filtra per autorizzazioni (un rapportino non ancora salvato usa il
+   * contesto «consumo»: i prestiti compaiono dopo il salvataggio della bozza).
+   */
+  async materialSources(siteId: ID, report: Pick<DailyReport, "id" | "siteId" | "authorId" | "workers"> | null, saved: boolean): Promise<MaterialSource[]> {
+    const { db } = this.state;
+    const user = this.currentUser();
+    if (!db || !user) return [];
+    if (!this.isRemote || !this.remote) {
+      return materialSourcesOf(db, report ? reportScope(user, { ...report, siteId }) : consumptionScope(user, siteId));
+    }
+    const rows = (await this.remote.writer().rpc("report_material_sources", { p_site: siteId, p_report: report && saved ? report.id : null })) as
+      | { warehouse_id: string; warehouse_name: string; warehouse_kind: string; plate: string | null; responsible_employee_id: string | null; responsible_name: string | null; product_id: string; available: number | string }[]
+      | null;
+    return (rows ?? []).map((r) => ({
+      warehouseId: r.warehouse_id,
+      warehouseName: r.warehouse_name,
+      warehouseKind: r.warehouse_kind as MaterialSource["warehouseKind"],
+      plate: r.plate,
+      responsibleEmployeeId: r.responsible_employee_id,
+      responsibleName: r.responsible_name,
+      productId: r.product_id,
+      available: Number(r.available),
+    }));
   }
 
   /** `true` se una scrittura verso il server è in attesa di conferma. */

@@ -129,7 +129,15 @@ export function planWorkEntryImport(
     plan.addWorks.push({ id: workLineId, description: `${activity?.title ?? "Lavorazione"}: ${e.description}`.slice(0, 500), activityId: activity?.id ?? null, quantity: null, unit: "" });
     const materialLineIds = e.materials.map((m) => {
       const id = newId();
-      plan.addMaterials.push({ id, productId: m.productId, quantity: m.quantity, source: "magazzino", warehouseId: e.warehouseId, movementId: null });
+      // 0017: dal magazzino temporaneo del lavoro il materiale è «affidato», usato dall'autore del lavoro; da un
+      // magazzino fisso resta una riga da sostituire (l'invio la rifiuta con un messaggio chiaro).
+      const wh = db.warehouses.find((w) => w.id === e.warehouseId);
+      const temporary = !!wh && wh.kind !== "principale" && wh.kind !== "deposito";
+      plan.addMaterials.push(
+        temporary
+          ? { id, productId: m.productId, quantity: m.quantity, source: "affidato", warehouseId: e.warehouseId, employeeId: e.employeeId, movementId: null }
+          : { id, productId: m.productId, quantity: m.quantity, source: "magazzino", warehouseId: e.warehouseId, movementId: null },
+      );
       return id;
     });
 

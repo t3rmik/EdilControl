@@ -16,6 +16,7 @@ import { buildSiteTimeline } from "@/features/sites/timeline";
 import { SITE, USER, WH, p } from "@/lib/seed/ids";
 import { canAccessSite } from "@/lib/permissions";
 import type { ReportInput, SiteInput } from "@/lib/validation/schemas";
+import { entrustToSite } from "./helpers/entrust";
 
 const NOW = new Date("2026-12-03T10:00:00");
 let counter = 0;
@@ -110,30 +111,50 @@ describe("Flussi obbligatori (livello dominio)", () => {
   });
 
   it("TEST 3 — consumo di 5 sacchi di cemento: la giacenza cala esattamente di 5", () => {
-    const before = getStock(h.db, cement, WH.central);
+    // 0017: si consuma solo dal materiale affidato (qui il magazzino del cantiere), mai dal magazzino fisso.
+    const fromFixed = h.run(
+      registerConsumption,
+      { values: { siteId: SITE.villa, warehouseId: WH.central, productId: cement, quantity: 5, note: "Test" }, operationKey: "k-cem-fix" },
+      USER.luca,
+    );
+    expect(fromFixed.ok).toBe(false);
+    if (!fromFixed.ok) expect(fromFixed.error).toMatch(/prima affida il materiale/);
+    const siteWh = entrustToSite(h, SITE.villa, cement, 10);
+    const before = getStock(h.db, cement, siteWh);
     // l'operaio non scarica direttamente: dichiara i materiali in "Registra lavoro"
     const byWorker = h.run(
       registerConsumption,
-      { values: { siteId: SITE.villa, warehouseId: WH.central, productId: cement, quantity: 5, note: "Test" }, operationKey: "k-cem-op" },
+      { values: { siteId: SITE.villa, warehouseId: siteWh, productId: cement, quantity: 5, note: "Test" }, operationKey: "k-cem-op" },
       USER.giuseppe,
     );
     expect(byWorker.ok).toBe(false);
-    expect(getStock(h.db, cement, WH.central)).toBe(before);
+    expect(getStock(h.db, cement, siteWh)).toBe(before);
     const res = h.run(
       registerConsumption,
-      { values: { siteId: SITE.villa, warehouseId: WH.central, productId: cement, quantity: 5, note: "Test" }, operationKey: "k-cem-5" },
+      { values: { siteId: SITE.villa, warehouseId: siteWh, productId: cement, quantity: 5, note: "Test" }, operationKey: "k-cem-5" },
       USER.luca,
     );
     expect(res.ok).toBe(true);
-    expect(getStock(h.db, cement, WH.central)).toBe(before - 5);
+    expect(getStock(h.db, cement, siteWh)).toBe(before - 5);
+    // chi registra e chi ha usato: il capocantiere stesso
+    const mv = h.db.movements.find((m) => m.operationKey === "consumo:k-cem-5")!;
+    expect(mv.userId).toBe(USER.luca);
+    expect(mv.employeeId).toBe(h.db.users.find((u) => u.id === USER.luca)!.employeeId);
     // stessa chiave operazione: nessun doppio scarico
     const again = h.run(
       registerConsumption,
-      { values: { siteId: SITE.villa, warehouseId: WH.central, productId: cement, quantity: 5, note: "Test" }, operationKey: "k-cem-5" },
+      { values: { siteId: SITE.villa, warehouseId: siteWh, productId: cement, quantity: 5, note: "Test" }, operationKey: "k-cem-5" },
       USER.luca,
     );
     expect(again.ok && again.duplicate).toBe(true);
-    expect(getStock(h.db, cement, WH.central)).toBe(before - 5);
+    expect(getStock(h.db, cement, siteWh)).toBe(before - 5);
+    // stessa chiave, nota diversa: errore, nulla cambia
+    const diff = h.run(
+      registerConsumption,
+      { values: { siteId: SITE.villa, warehouseId: siteWh, productId: cement, quantity: 5, note: "Altro" }, operationKey: "k-cem-5" },
+      USER.luca,
+    );
+    expect(diff.ok).toBe(false);
   });
 
   it("TEST 4 — scarico superiore alla giacenza: bloccato e stato invariato", () => {
@@ -147,9 +168,17 @@ describe("Flussi obbligatori (livello dominio)", () => {
       operationKey: "k-over",
     });
     expect(res.ok).toBe(false);
-    if (!res.ok) expect(res.error).toMatch(/Giacenza insufficiente/);
+    // 0017: dal magazzino fisso lo scarico verso il cantiere è rifiutato prima ancora della giacenza.
+    if (!res.ok) expect(res.error).toMatch(/prima affida il materiale/);
     expect(h.db.movements.length).toBe(movementsBefore);
     expect(getStock(h.db, cement, WH.central)).toBe(stock);
+    // Consumo dal magazzino del cantiere oltre la giacenza: bloccato e stato invariato.
+    const siteWh = entrustToSite(h, SITE.villa, cement, 3);
+    const n = h.db.movements.length;
+    const over = h.run(registerConsumption, { values: { siteId: SITE.villa, warehouseId: siteWh, productId: cement, quantity: 4, note: "" }, operationKey: "k-over-site" }, USER.luca);
+    expect(over.ok).toBe(false);
+    if (!over.ok) expect(over.error).toMatch(/Giacenza insufficiente/);
+    expect(h.db.movements.length).toBe(n);
   });
 
   it("TEST 5 + 6 — richiesta approvata senza scarico; la consegna crea un solo movimento", () => {
@@ -172,7 +201,11 @@ describe("Flussi obbligatori (livello dominio)", () => {
     const delivery = { id, warehouseId: WH.central, lines: [{ itemId: req().items[0].id, quantity: 10 }], note: "", operationKey: "dlv-1" };
     expect(h.run(deliverRequest, delivery).ok).toBe(true);
     expect(h.db.movements.length).toBe(movementsBefore + 1); // TEST 6
-    expect(getStock(h.db, cement)).toBe(stockBefore - 10);
+    // 0017: la consegna è un affidamento al magazzino del cantiere: il totale dell'impresa non cambia.
+    const delivered = h.db.movements[h.db.movements.length - 1];
+    expect(delivered.type).toBe("affidamento");
+    expect(getStock(h.db, cement)).toBe(stockBefore);
+    expect(getStock(h.db, cement, WH.central)).toBe(getStock(createDemoDatabase(NOW), cement, WH.central) - 10);
     expect(req().status).toBe("consegnata");
 
     // doppio invio della stessa consegna: idempotente
@@ -247,20 +280,21 @@ describe("Flussi obbligatori (livello dominio)", () => {
     expect(h.db.purchaseOrders.find((o) => o.id === order.id)!.items[0].quantityReceived).toBe(receivedBefore);
   });
 
-  it("rapportino con materiali da magazzino: scarico all'invio, nessun doppio scarico al reinvio", () => {
+  it("rapportino con materiale affidato: scarico all'invio, nessun doppio scarico al reinvio", () => {
+    const siteWh = entrustToSite(h, SITE.villa, cement, 10);
     const values: ReportInput = {
       siteId: SITE.villa, date: "2026-12-03", weather: "sereno", temperature: null,
       workers: [{ employeeId: h.db.employees[2].id, hours: 8 }],
       works: [{ id: "w1", description: "Massetto", activityId: null, quantity: null, unit: "" }],
-      materials: [{ id: "m1", productId: cement, quantity: 5, source: "magazzino", warehouseId: WH.central, movementId: null }],
+      materials: [{ id: "m1", productId: cement, quantity: 5, source: "affidato", warehouseId: siteWh, employeeId: h.db.employees[2].id, movementId: null }],
       problems: "", delays: "", incident: { occurred: false, description: "" }, notes: "", photoIds: [],
     };
-    const before = getStock(h.db, cement, WH.central);
+    const before = getStock(h.db, cement, siteWh);
     const saved = h.run(saveReportDraft, { values, photos: [] }, USER.luca);
     const id = saved.ok ? saved.value.id : "";
-    expect(getStock(h.db, cement, WH.central)).toBe(before); // la bozza non scarica
+    expect(getStock(h.db, cement, siteWh)).toBe(before); // la bozza non scarica
     h.run(submitReport, { id }, USER.luca);
-    expect(getStock(h.db, cement, WH.central)).toBe(before - 5);
+    expect(getStock(h.db, cement, siteWh)).toBe(before - 5);
     h.run(rejectReport, { id, reason: "Correggere le ore" });
     // cambiare prodotto o magazzino di una riga già scaricata: bloccato
     const posted = h.db.dailyReports.find((r) => r.id === id)!.materials[0];
@@ -271,16 +305,16 @@ describe("Flussi obbligatori (livello dominio)", () => {
     let report = h.db.dailyReports.find((r) => r.id === id)!;
     h.run(saveReportDraft, { id, values: { ...values, materials: report.materials }, photos: [] }, USER.luca);
     h.run(submitReport, { id }, USER.luca);
-    expect(getStock(h.db, cement, WH.central)).toBe(before - 5);
+    expect(getStock(h.db, cement, siteWh)).toBe(before - 5);
     expect(count()).toBe(1);
 
     // correzione 5 → 3: un solo reso di rettifica da 2, non un secondo scarico
     h.run(rejectReport, { id, reason: "Quantità errata" });
     report = h.db.dailyReports.find((r) => r.id === id)!;
     expect(h.run(saveReportDraft, { id, values: { ...values, materials: [{ ...report.materials[0], quantity: 3 }] }, photos: [] }, USER.luca).ok).toBe(true);
-    expect(getStock(h.db, cement, WH.central)).toBe(before - 5); // la bozza non movimenta
+    expect(getStock(h.db, cement, siteWh)).toBe(before - 5); // la bozza non movimenta
     expect(h.run(submitReport, { id }, USER.luca).ok).toBe(true);
-    expect(getStock(h.db, cement, WH.central)).toBe(before - 3);
+    expect(getStock(h.db, cement, siteWh)).toBe(before - 3);
     const adj = h.db.movements.filter((m) => m.sourceId === id && m.operationKey.includes(":rettifica:"));
     expect(adj).toHaveLength(1);
     expect(adj[0]).toMatchObject({ type: "reso_cantiere", quantity: 2 });
@@ -290,7 +324,7 @@ describe("Flussi obbligatori (livello dominio)", () => {
     report = h.db.dailyReports.find((r) => r.id === id)!;
     h.run(saveReportDraft, { id, values: { ...values, materials: report.materials }, photos: [] }, USER.luca);
     h.run(submitReport, { id }, USER.luca);
-    expect(getStock(h.db, cement, WH.central)).toBe(before - 3);
+    expect(getStock(h.db, cement, siteWh)).toBe(before - 3);
     expect(count()).toBe(2);
 
     // correzione 3 → 6 e poi rimozione della riga: rettifiche successive, saldo a zero
@@ -298,12 +332,14 @@ describe("Flussi obbligatori (livello dominio)", () => {
     report = h.db.dailyReports.find((r) => r.id === id)!;
     h.run(saveReportDraft, { id, values: { ...values, materials: [{ ...report.materials[0], quantity: 6 }] }, photos: [] }, USER.luca);
     h.run(submitReport, { id }, USER.luca);
-    expect(getStock(h.db, cement, WH.central)).toBe(before - 6);
+    expect(getStock(h.db, cement, siteWh)).toBe(before - 6);
     h.run(rejectReport, { id, reason: "Materiale non usato" });
     h.run(saveReportDraft, { id, values: { ...values, materials: [] }, photos: [] }, USER.luca);
     h.run(submitReport, { id }, USER.luca);
-    expect(getStock(h.db, cement, WH.central)).toBe(before);
+    expect(getStock(h.db, cement, siteWh)).toBe(before);
     expect(count()).toBe(4);
+    // ogni reso torna all'origine con l'utilizzatore originale
+    for (const m of h.db.movements.filter((m) => m.sourceId === id)) expect(m.employeeId).toBe(h.db.employees[2].id);
     expect(validateDatabaseIntegrity(h.db)).toEqual([]);
   });
 

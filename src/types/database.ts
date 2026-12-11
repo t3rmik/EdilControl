@@ -215,6 +215,7 @@ export type Database = {
           source: string;
           warehouse_id: string | null;
           movement_id: string | null;
+          employee_id: string | null;
         };
         Insert: {
           id?: string;
@@ -225,6 +226,7 @@ export type Database = {
           source: string;
           warehouse_id?: string | null;
           movement_id?: string | null;
+          employee_id?: string | null;
         };
         Update: {
           id?: string;
@@ -235,8 +237,16 @@ export type Database = {
           source?: string;
           warehouse_id?: string | null;
           movement_id?: string | null;
+          employee_id?: string | null;
         };
         Relationships: [
+          {
+            foreignKeyName: "daily_report_materials_employee_id_same_org";
+            columns: ["organization_id", "employee_id"];
+            isOneToOne: false;
+            referencedRelation: "employees";
+            referencedColumns: ["organization_id", "id"];
+          },
           {
             foreignKeyName: "daily_report_materials_movement_id_fkey";
             columns: ["movement_id"];
@@ -2253,6 +2263,84 @@ export type Database = {
           },
         ];
       };
+      report_return_regularizations: {
+        Row: {
+          organization_id: string;
+          operation_key: string;
+          report_id: string;
+          line_id: string;
+          movement_id: string;
+          from_warehouse_id: string;
+          to_warehouse_id: string;
+          quantity: number;
+          reason: string;
+          profile_id: string | null;
+          created_at: string;
+        };
+        Insert: {
+          organization_id: string;
+          operation_key: string;
+          report_id: string;
+          line_id: string;
+          movement_id: string;
+          from_warehouse_id: string;
+          to_warehouse_id: string;
+          quantity: number;
+          reason: string;
+          profile_id?: string | null;
+          created_at?: string;
+        };
+        Update: {
+          organization_id?: string;
+          operation_key?: string;
+          report_id?: string;
+          line_id?: string;
+          movement_id?: string;
+          from_warehouse_id?: string;
+          to_warehouse_id?: string;
+          quantity?: number;
+          reason?: string;
+          profile_id?: string | null;
+          created_at?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "report_return_regularizations_from_same_org";
+            columns: ["organization_id", "from_warehouse_id"];
+            isOneToOne: false;
+            referencedRelation: "warehouses";
+            referencedColumns: ["organization_id", "id"];
+          },
+          {
+            foreignKeyName: "report_return_regularizations_movement_same_org";
+            columns: ["organization_id", "movement_id"];
+            isOneToOne: false;
+            referencedRelation: "stock_movements";
+            referencedColumns: ["organization_id", "id"];
+          },
+          {
+            foreignKeyName: "report_return_regularizations_organization_id_fkey";
+            columns: ["organization_id"];
+            isOneToOne: false;
+            referencedRelation: "organizations";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "report_return_regularizations_report_same_org";
+            columns: ["organization_id", "report_id"];
+            isOneToOne: false;
+            referencedRelation: "daily_reports";
+            referencedColumns: ["organization_id", "id"];
+          },
+          {
+            foreignKeyName: "report_return_regularizations_to_same_org";
+            columns: ["organization_id", "to_warehouse_id"];
+            isOneToOne: false;
+            referencedRelation: "warehouses";
+            referencedColumns: ["organization_id", "id"];
+          },
+        ];
+      };
       report_submissions: {
         Row: {
           organization_id: string;
@@ -3157,6 +3245,10 @@ export type Database = {
     };
     Views: { [_ in never]: never };
     Functions: {
+      assign_and_consume: {
+        Args: { p: Json };
+        Returns: Json;
+      };
       close_warehouse: {
         Args: { p_warehouse: string };
         Returns: boolean;
@@ -3221,9 +3313,17 @@ export type Database = {
         Args: { p_operation: Json };
         Returns: Json;
       };
+      regularize_report_return: {
+        Args: { p: Json };
+        Returns: Json;
+      };
       reopen_daily_report: {
         Args: { p_report: string };
         Returns: undefined;
+      };
+      report_material_sources: {
+        Args: { p_site: string; p_report?: string };
+        Returns: { warehouse_id: string; warehouse_name: string; warehouse_kind: string; plate: string; responsible_employee_id: string; responsible_name: string; product_id: string; available: number }[];
       };
       review_daily_report: {
         Args: { p_report: string; p_decision: string; p_reason?: string };

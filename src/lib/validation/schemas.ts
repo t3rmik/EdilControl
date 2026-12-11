@@ -84,9 +84,12 @@ const reportMaterialSchema = z.object({
   id: z.string(),
   productId: req("Prodotto"),
   quantity: positive("Quantità"),
-  source: z.enum(["magazzino", "cantiere"]),
+  /** «magazzino» resta leggibile per le righe storiche: l'invio la rifiuta (migrazione 0017). */
+  source: z.enum(["affidato", "magazzino", "cantiere"]),
   warehouseId: optionalId,
   movementId: optionalId,
+  /** Chi ha usato il materiale (riga «affidato»). */
+  employeeId: optionalId.optional(),
 });
 
 /** Schema completo, richiesto per l'INVIO del rapportino. */
@@ -220,6 +223,27 @@ export const stockOperationSchema = z.object({
 });
 export type StockOperationInput = z.infer<typeof stockOperationSchema>;
 
+/**
+ * «Affida e consuma» (solo titolare, migrazione 0017): il materiale preso da un magazzino fisso passa da un
+ * magazzino temporaneo (furgone, squadra o, se non indicato, il magazzino del cantiere) e viene consumato sul
+ * cantiere, in un'unica operazione. Chi ha usato il materiale e il motivo sono obbligatori.
+ */
+export const assignConsumeSchema = z.object({
+  fromWarehouseId: req("Magazzino di origine"),
+  /** Vuoto = magazzino del cantiere (creato se manca). */
+  toWarehouseId: optionalId,
+  siteId: req("Cantiere"),
+  employeeId: req("Chi ha usato il materiale"),
+  reason: req("Motivo").max(300, tooLong("Motivo", 300)),
+  note: text("Note", 500),
+  documentRef: text("Riferimento documento", 60),
+  lines: z
+    .array(z.object({ productId: req("Prodotto"), quantity: positive("Quantità") }))
+    .min(1, "Aggiungi almeno un articolo")
+    .max(100, "Puoi registrare al massimo 100 articoli per operazione"),
+});
+export type AssignConsumeInput = z.infer<typeof assignConsumeSchema>;
+
 /** Conta di fine giornata di un magazzino temporaneo: per ogni articolo giacenza vista e quantità contata. */
 export const stockCountSchema = z.object({
   warehouseId: req("Magazzino"),
@@ -243,6 +267,8 @@ export const consumptionSchema = z.object({
   productId: req("Prodotto"),
   quantity: positive("Quantità"),
   note: text("Nota", 300),
+  /** Chi ha usato il materiale: solo il titolare può indicare un'altra persona (vuoto = sé stesso). */
+  employeeId: optionalId.optional(),
 });
 export type ConsumptionInput = z.infer<typeof consumptionSchema>;
 

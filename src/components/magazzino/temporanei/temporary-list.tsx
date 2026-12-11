@@ -18,6 +18,7 @@ import { WAREHOUSE_CLOSED, WAREHOUSE_KIND } from "@/config/labels";
 import { formatDateTime } from "@/lib/utils/format";
 import { useMovementView } from "../movement-helpers";
 import { NewTemporaryDialog } from "./new-temporary-dialog";
+import { AssignConsumeDialog } from "./assign-consume-dialog";
 import { ShortageSummary } from "./shortage-summary";
 
 const ALL = "tutti";
@@ -64,7 +65,7 @@ export function TemporaryWarehousesPage() {
             ? "Materiale affidato a furgoni, squadre e magazzini di cantiere. Ogni passaggio resta nei movimenti: chi, cosa, quanto, da dove, verso dove e quando."
             : "Il materiale affidato a te o ai tuoi cantieri: giacenza attuale e storico."
         }
-        actions={manage ? <NewTemporaryDialog /> : undefined}
+        actions={manage ? <div className="flex flex-wrap gap-2"><AssignConsumeDialog /><NewTemporaryDialog /></div> : undefined}
       />
 
       <div className="space-y-4 md:space-y-6">

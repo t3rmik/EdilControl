@@ -20,7 +20,7 @@ import {
 import { deleteReportDraft, rejectReport, saveReportDraft, submitReport } from "@/features/reports/service";
 import { registerConsumption } from "@/features/inventory/service";
 import type { ReportInput } from "@/lib/validation/schemas";
-import { EMP, SITE, USER, WH, p } from "@/lib/seed/ids";
+import { EMP, SITE, USER, p } from "@/lib/seed/ids";
 
 const NOW = new Date("2026-12-03T10:00:00");
 let counter = 0;
@@ -43,6 +43,8 @@ function harness() {
 
 const photo = (id: string) => ({ id, fileName: `${id}.jpg`, sizeBytes: 1000, width: 800, height: 600, caption: "", takenAt: "2026-12-03T09:00:00.000Z" });
 
+import { entrustToSite } from "./helpers/entrust";
+
 describe("Operaio: operazioni semplici", () => {
   let h: ReturnType<typeof harness>;
   const giuseppeActivity = () => h.db.activities.find((a) => a.title === "Muratura nuove partizioni interne")!;
@@ -52,7 +54,7 @@ describe("Operaio: operazioni semplici", () => {
     hours: 6,
     description: "Posati blocchi forati piano terra lato nord",
     materials: [{ productId: p(1), quantity: 4 }],
-    warehouseId: WH.central,
+    warehouseId: siteWh,
     photos: [photo("foto-a")],
     notes: "Manca un bancale di blocchi",
     operationKey: "op-1",
@@ -66,7 +68,7 @@ describe("Operaio: operazioni semplici", () => {
     temperature: null,
     workers: [{ employeeId: EMP.giuseppe, hours: 6 }],
     works: [{ id: "wl-1", description: "Muratura partizioni", activityId: giuseppeActivity().id, quantity: null, unit: "" }],
-    materials: [{ id: "ml-1", productId: p(1), quantity: 4, source: "magazzino", warehouseId: WH.central, movementId: null }],
+    materials: [{ id: "ml-1", productId: p(1), quantity: 4, source: "affidato", warehouseId: siteWh, employeeId: EMP.giuseppe, movementId: null }],
     problems: "",
     delays: "",
     incident: { occurred: false, description: "" },
@@ -74,8 +76,12 @@ describe("Operaio: operazioni semplici", () => {
     photoIds: [],
     ...over,
   });
+  let siteWh = "";
   beforeEach(() => {
     h = harness();
+    // 0017: materiale affidato al magazzino del cantiere (si consuma solo da lì).
+    siteWh = entrustToSite(h, SITE.villa, p(1), 20);
+    entrustToSite(h, SITE.villa, p(2), 20);
   });
 
   it("l'operaio non ha il rapportino giornaliero: il permesso resta invariato", () => {
@@ -88,7 +94,7 @@ describe("Operaio: operazioni semplici", () => {
   });
 
   it("registra lavoro: salva la registrazione da verificare senza movimenti né ore contabilizzate", () => {
-    const before = { stock: getStock(h.db, p(1), WH.central), hours: giuseppeActivity().actualHours, movements: h.db.movements.length };
+    const before = { stock: getStock(h.db, p(1), siteWh), hours: giuseppeActivity().actualHours, movements: h.db.movements.length };
     const res = h.run(registerWork, entry(), USER.giuseppe);
     expect(res.ok).toBe(true);
     const w = registered();
@@ -99,7 +105,7 @@ describe("Operaio: operazioni semplici", () => {
       hours: 6,
       progressAfter: 70,
       status: "da_verificare",
-      warehouseId: WH.central,
+      warehouseId: siteWh,
       photoIds: ["foto-a"],
       notes: "Manca un bancale di blocchi",
       reportId: null,
@@ -108,7 +114,7 @@ describe("Operaio: operazioni semplici", () => {
     expect(w.materials).toEqual([expect.objectContaining({ productId: p(1), quantity: 4 })]);
     // avanzamento dichiarato aggiornato, ma ore e magazzino invariati
     expect(giuseppeActivity()).toMatchObject({ progress: 70, status: "in_corso", actualHours: before.hours });
-    expect(getStock(h.db, p(1), WH.central)).toBe(before.stock);
+    expect(getStock(h.db, p(1), siteWh)).toBe(before.stock);
     expect(h.db.movements.length).toBe(before.movements);
     expect(h.db.photos.find((x) => x.id === "foto-a")).toMatchObject({ siteId: SITE.villa, reportId: null, issueId: null });
     expect(h.db.notifications.some((n) => n.type === "lavoro_registrato" && n.siteId === SITE.villa && n.audience.includes("capocantiere"))).toBe(true);
@@ -157,13 +163,13 @@ describe("Operaio: operazioni semplici", () => {
     expect(workerEntryState(registered())).toBe("inviato");
     expect(h.run(markWorkEntryViewed, { id }, USER.luca).ok).toBe(true);
     expect(workerEntryState(registered())).toBe("in_verifica");
-    const before = { movements: h.db.movements.length, hours: giuseppeActivity().actualHours, stock: getStock(h.db, p(1), WH.central) };
+    const before = { movements: h.db.movements.length, hours: giuseppeActivity().actualHours, stock: getStock(h.db, p(1), siteWh) };
     expect(h.run(confirmWorkEntry, { id }, USER.luca).ok).toBe(true);
     expect(registered()).toMatchObject({ status: "verificato", reviewedBy: USER.luca });
     expect(workerEntryState(registered())).toBe("confermato");
     expect(h.db.movements.length).toBe(before.movements);
     expect(giuseppeActivity().actualHours).toBe(before.hours);
-    expect(getStock(h.db, p(1), WH.central)).toBe(before.stock);
+    expect(getStock(h.db, p(1), siteWh)).toBe(before.stock);
     expect(registered().reviews.map((r) => r.action)).toEqual(["inviata", "vista", "confermata"]);
     // seconda conferma rifiutata
     expect(h.run(confirmWorkEntry, { id }, USER.luca).ok).toBe(false);
@@ -179,7 +185,7 @@ describe("Operaio: operazioni semplici", () => {
     // non si conferma prima della correzione
     expect(h.run(confirmWorkEntry, { id }, USER.luca).ok).toBe(false);
     // solo l'autore corregge
-    const fix = { id, progress: 70, hours: 4, description: "Posati blocchi forati piano terra", materials: [{ productId: p(1), quantity: 3 }], warehouseId: WH.central, notes: "", photos: [photo("foto-z")] };
+    const fix = { id, progress: 70, hours: 4, description: "Posati blocchi forati piano terra", materials: [{ productId: p(1), quantity: 3 }], warehouseId: siteWh, notes: "", photos: [photo("foto-z")] };
     expect(h.run(updateWorkEntry, fix, USER.luca).ok).toBe(false);
     const res = h.run(updateWorkEntry, fix, USER.giuseppe);
     expect(res.ok).toBe(true);
@@ -199,7 +205,7 @@ describe("Operaio: operazioni semplici", () => {
     h.run(confirmWorkEntry, { id }, USER.luca);
     expect(importableWorkEntries(h.db, SITE.villa).map((w) => w.id)).toEqual([id]);
 
-    const stock0 = getStock(h.db, p(1), WH.central);
+    const stock0 = getStock(h.db, p(1), siteWh);
     const movements0 = h.db.movements.length;
     const saved = h.run(saveReportDraft, { values: reportValues(), photos: [], workEntryIds: [id] }, USER.luca);
     expect(saved.ok).toBe(true);
@@ -217,7 +223,7 @@ describe("Operaio: operazioni semplici", () => {
 
     // invio: un solo scarico (dalla riga del rapportino), nessun altro movimento
     expect(h.run(submitReport, { id: reportId }, USER.luca).ok).toBe(true);
-    expect(getStock(h.db, p(1), WH.central)).toBe(stock0 - 4);
+    expect(getStock(h.db, p(1), siteWh)).toBe(stock0 - 4);
     expect(h.db.movements.length).toBe(movements0 + 1);
     // la registrazione collegata non è più correggibile
     expect(h.run(requestWorkEntryCorrection, { id, reason: "Ricontrolla i materiali" }, USER.luca).ok).toBe(false);
@@ -236,13 +242,19 @@ describe("Operaio: operazioni semplici", () => {
     h.run(saveReportDraft, { id: reportId, values: reportValues(), photos: [], workEntryIds: [] }, USER.luca);
     expect(registered().reportId).toBeNull();
     h.run(saveReportDraft, { id: reportId, values: reportValues(), photos: [], workEntryIds: [id] }, USER.luca);
+    // 0018: la bozza con lavori collegati non si elimina (lo scollegamento deve lasciare un evento)…
+    const refused = h.run(deleteReportDraft, { id: reportId }, USER.luca);
+    expect(refused.ok).toBe(false);
+    expect(registered().reportId).toBe(reportId);
+    // …si scollega (evento «scollegato») e poi si elimina: il lavoro torna disponibile.
+    h.run(saveReportDraft, { id: reportId, values: reportValues(), photos: [], workEntryIds: [] }, USER.luca);
     expect(h.run(deleteReportDraft, { id: reportId }, USER.luca).ok).toBe(true);
     expect(registered().reportId).toBeNull();
     expect(validateDatabaseIntegrity(h.db)).toEqual([]);
   });
 
   it("regressione doppio scarico: materiali dichiarati nel lavoro → rapportino → reinvio e rettifica, un solo movimento per materiale", () => {
-    const stock = (id: string) => getStock(h.db, id, WH.central);
+    const stock = (id: string) => getStock(h.db, id, siteWh);
     const fromReport = (reportId: string) => h.db.movements.filter((m) => m.sourceId === reportId);
     const noNegative = () => {
       for (const prod of h.db.products) for (const wh of h.db.warehouses) expect(getStock(h.db, prod.id, wh.id)).toBeGreaterThanOrEqual(0);
@@ -252,7 +264,7 @@ describe("Operaio: operazioni semplici", () => {
     const movements0 = h.db.movements.length;
 
     // 1. nessuno scarico diretto per l'operaio (vale anche se il dialog venisse aperto)
-    const direct = h.run(registerConsumption, { values: { siteId: SITE.villa, warehouseId: WH.central, productId: p(1), quantity: 4, note: "" }, operationKey: "dir-1" }, USER.giuseppe);
+    const direct = h.run(registerConsumption, { values: { siteId: SITE.villa, warehouseId: siteWh, productId: p(1), quantity: 4, note: "" }, operationKey: "dir-1" }, USER.giuseppe);
     expect(direct.ok).toBe(false);
 
     // 2. materiali dichiarati nel lavoro, poi confermati: nessun movimento
@@ -263,8 +275,8 @@ describe("Operaio: operazioni semplici", () => {
 
     // 3. importazione nella bozza e salvataggi ripetuti (anche con l'id ripetuto): nessun movimento
     const lines = [
-      { id: "ml-1", productId: p(1), quantity: 4, source: "magazzino" as const, warehouseId: WH.central, movementId: null },
-      { id: "ml-2", productId: p(2), quantity: 3, source: "magazzino" as const, warehouseId: WH.central, movementId: null },
+      { id: "ml-1", productId: p(1), quantity: 4, source: "affidato" as const, warehouseId: siteWh, employeeId: EMP.giuseppe, movementId: null },
+      { id: "ml-2", productId: p(2), quantity: 3, source: "affidato" as const, warehouseId: siteWh, employeeId: EMP.giuseppe, movementId: null },
     ];
     const saved = h.run(saveReportDraft, { values: reportValues({ materials: lines }), photos: [], workEntryIds: [id] }, USER.luca);
     expect(saved.ok).toBe(true);

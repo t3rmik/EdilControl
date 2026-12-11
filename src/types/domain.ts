@@ -197,7 +197,14 @@ export interface ReportWorkLine {
  * - `magazzino`: prelievo dal magazzino → all'invio genera uno "Scarico per cantiere".
  * - `cantiere`: materiale già consegnato al cantiere → solo registrazione, nessun movimento.
  */
-export type ReportMaterialSource = "magazzino" | "cantiere";
+/**
+ * Origine del materiale di una riga del rapportino:
+ * - `affidato`: dal furgone, dalla squadra o dal magazzino del cantiere (l'unico prelievo ammesso, migrazione 0017);
+ * - `cantiere`: materiale già in cantiere, nessun movimento;
+ * - `magazzino`: prelievo diretto da un magazzino fisso. Solo righe storiche: una bozza che la contiene si salva,
+ *   ma l'invio la rifiuta («sostituisci con materiale affidato»).
+ */
+export type ReportMaterialSource = "affidato" | "magazzino" | "cantiere";
 
 export interface ReportMaterialLine {
   id: ID;
@@ -207,6 +214,11 @@ export interface ReportMaterialLine {
   warehouseId: ID | null;
   /** Movimento generato all'invio (garantisce l'idempotenza). */
   movementId: ID | null;
+  /**
+   * Chi ha usato il materiale (riga `affidato`): tra i presenti del rapportino o il suo autore. Diverso da chi
+   * registra il movimento. `null` per le righe precedenti alla migrazione 0017 e per quelle `cantiere`.
+   */
+  employeeId?: ID | null;
 }
 
 export interface ReportIncident {
@@ -264,6 +276,12 @@ export interface WorkEntryReview {
   userId: ID;
   action: WorkEntryReviewAction;
   note: string;
+  /** 0018: numero dell'evento nel lavoro (1, 2, …), come work_entry_events.seq. Assente per «vista». */
+  seq?: number;
+  /** 0018: chiave univoca dell'evento (lav:, lavmod:, lavrev:, link:, unlink:). */
+  key?: string;
+  /** 0018: contenuto dell'evento, per riconoscere un reinvio identico. */
+  hash?: string;
 }
 
 export interface WorkEntryMaterial {
@@ -310,6 +328,10 @@ export interface WorkEntry {
   reviews: WorkEntryReview[];
   /** Chiave dell'invio: un secondo invio con la stessa chiave non registra nulla. */
   operationKey: string;
+  /** 0018: contenuto normalizzato della registrazione (stessa chiave con contenuto diverso = errore). */
+  contentHash?: string;
+  /** 0018: ultimo numero di evento (work_entries.event_seq). */
+  eventSeq?: number;
   createdAt: ISODateTime;
   updatedAt: ISODateTime;
 }
@@ -928,6 +950,26 @@ export interface DemoDatabase {
    * Assente nella demo locale.
    */
   people?: PersonRef[];
+  /**
+   * Regolarizzazioni dei resi del rapportino verso un magazzino diverso dall'origine chiusa (pacchetto 7, solo
+   * titolare). Registro immutabile; nella demo serve all'idempotenza. Assente nei dati precedenti e in modalità
+   * Supabase (la tabella non si legge dalle API).
+   */
+  reportReturnRegularizations?: ReportReturnRegularization[];
+}
+
+/** Reso di una riga del rapportino registrato dal titolare perché il magazzino d'origine è chiuso. */
+export interface ReportReturnRegularization {
+  operationKey: string;
+  reportId: ID;
+  lineId: ID;
+  movementId: ID;
+  fromWarehouseId: ID;
+  toWarehouseId: ID;
+  quantity: number;
+  reason: string;
+  userId: ID;
+  createdAt: ISODateTime;
 }
 
 /** Nome visibile di una persona: niente email, telefono, costi, stato o note. */

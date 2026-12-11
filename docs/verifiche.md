@@ -121,6 +121,47 @@ temporaneo con le stesse migrazioni, gli stub di `auth`/`storage` e il seed:
 - nessuna funzione di `public` eseguibile da `anon`;
 - cancellazione di un'organizzazione con il flag (in una transazione annullata): zero righe residue.
 
+## Pacchetto 7a — consumi solo da materiale affidato (migrazione 0017, 11 dicembre 2026)
+
+| Tipo | Comando | Esito |
+|---|---|---|
+| TypeScript | `npm run typecheck` | 0 errori |
+| Lint | `npm run lint` | 0 errori, 0 avvisi |
+| Vitest | `npm test` | **358 test superati su 358** (29 file); i test esistenti sono stati adattati alla nuova regola, nessuno eliminato |
+| PGlite | `npm run db:verify` | **399 controlli superati, 0 falliti** (0001–0017 + seed) |
+| PGlite, controprova | `EDIL_SKIP_MIGRATIONS=20261210000017 EDIL_VERIFY_ONLY=consumiAffidati npm run db:verify` | con la 0017: 79 superati su 79; senza: 48 falliti su 78 eseguiti (attesi: i controlli che non dipendono dalla 0017 restano verdi) |
+| PGlite, rollback | `npm run db:verify:rollback` | 6 superati: up → down → definizioni identiche a prima → up; la down si rifiuta con dati nuovi |
+| PostgreSQL 16 reale | `npm run db:verify:concurrency` | 14 superati (invii concorrenti oltre il disponibile, stessa chiave con contenuti diversi, lock) |
+| Build | `npm run build` | riuscita |
+| Demo Chromium 375 px | Playwright | titolare affida 6 sacchi a FUR-01; Luca compila il rapportino (riga «Materiale affidato», FUR-01, usato da Giuseppe) e lo invia: un movimento. «Affida e consuma» a due righe: due testate da 2 righe. Nessuno sbordo orizzontale (corretti due sbordi: riga articolo del rapportino e dialog). |
+
+Nuove sezioni: `consumiAffidati` (magazzini ammessi per contesto e ruolo, isolamento, campi protetti, resi
+dall'origine con l'utilizzatore originale, origine chiusa e «Regolarizza reso», idempotenza completa delle
+operazioni, «Affida e consuma» anche multi-riga, consegne come affidamento, righe storiche, privilegi e catalogo,
+coerenza TS↔SQL di `_consume_allowed`).
+
+## Pacchetto 7b — lavori degli operai (migrazione 0018, 11 dicembre 2026)
+
+| Tipo | Comando | Esito |
+|---|---|---|
+| TypeScript | `npm run typecheck` | 0 errori |
+| Lint | `npm run lint` | 0 errori, 0 avvisi |
+| Vitest | `npm test` | **368 test superati su 368** (30 file): 10 nuovi in `tests/lavori-operai.test.ts`; 4 esistenti adattati alle regole 0018 (magazzino ammesso nel contesto «lavoro», bozza con lavori collegati non eliminabile), nessuno eliminato |
+| PGlite | `npm run db:verify` | **431 controlli superati, 0 falliti** (0001–0018 + seed); sezione `lavoriOperai`: 52 su 52 |
+| PGlite, controprova 0018 | `EDIL_SKIP_MIGRATIONS=20261210000018 EDIL_VERIFY_ONLY=lavoriOperai npm run db:verify` | senza la 0018: **31 falliti**, 20 superati (solo migrazioni, seed e coerenza del seed) |
+| PGlite, autonomia 0017 | `EDIL_SKIP_MIGRATIONS=20261210000018 EDIL_VERIFY_ONLY=consumiAffidati npm run db:verify` | 79 superati su 79 |
+| PGlite, rollback | `npm run db:verify:rollback` | 12 superati (0017 e 0018: catalogo identico dopo la down, riapplicazione identica, rifiuto con dati, nessuna modifica parziale) |
+| PostgreSQL 16 reale | `npm run db:verify:concurrency` | **22 superati**: doppio collegamento concorrente (uno riesce, l'altro attende ~1,2 s e riceve `EC_STATO` annullando il proprio salvataggio), retry concorrente dello stesso salvataggio (un solo effetto), stessa chiave evento in revisione e registrazione (un evento), ordine dei lock `lav:` → `mov:` (con `lav:` tenuto da un'altra sessione l'invio non attende — 41 ms — la registrazione sì — 1,7 s), carico misto senza giacenze negative |
+| Build | `npm run build` | riuscita |
+| Demo Chromium 375 px | Playwright | titolare affida 10 sacchi a FUR-01; Giuseppe registra il lavoro (4 sacchi, «Preso da: Furgone FUR-01», il fisso non è più proposto); Luca conferma, inserisce il lavoro nel rapportino e lo invia: lavoro collegato (eventi 1 `lav`, 2 `lavrev`, 3 `link`), **un** `scarico_cantiere` da 4 da FUR-01 con `user_id` Luca ed `employee_id` Giuseppe. Nessuno sbordo orizzontale. |
+
+Sezione `lavoriOperai` (PGlite): registrazione per ruolo, autore dall'autenticazione, idempotenza ed `EC_CHIAVE` su
+registrazione, correzione e revisione, sequenza degli eventi, immutabilità di eventi e richieste (UPDATE, DELETE,
+TRUNCATE), nessuna scrittura diretta, collegamento e scollegamento, doppio collegamento, errore durante il
+collegamento con rollback completo (stato SQL confrontato prima e dopo), retry del salvataggio atomico e stessa
+chiave con contenuto diverso, due lavori oltre il disponibile rifiutati all'invio, privilegi e catalogo.
+**Nessuna prova su Supabase reale**; il client in modalità Supabase non usa ancora le RPC della 0018.
+
 ## Non verificato
 
 - Nessun progetto Supabase reale è stato creato: RLS e RPC sono verificate solo in PGlite

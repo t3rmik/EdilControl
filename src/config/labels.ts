@@ -84,7 +84,8 @@ export const WEATHER: Record<Weather, string> = {
 };
 
 export const MATERIAL_SOURCE: Record<ReportMaterialSource, string> = {
-  magazzino: "Dal magazzino",
+  affidato: "Materiale affidato",
+  magazzino: "Dal magazzino fisso (non più ammesso)",
   cantiere: "Già presente in cantiere",
 };
 

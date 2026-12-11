@@ -65,6 +65,8 @@ const movement = (values: Partial<ManualMovementInput>): ManualMovementInput => 
   ...values,
 });
 
+import { entrustToSite } from "./helpers/entrust";
+
 describe("Giacenze: letture pure", () => {
   let h: ReturnType<typeof harness>;
   beforeEach(() => {
@@ -329,9 +331,13 @@ describe("Registrazione movimenti: controlli del servizio", () => {
   });
 
   it("consumo del capocantiere: solo sui propri cantieri, una volta sola", () => {
-    const values = { siteId: SITE.condominio, warehouseId: WH.central, productId: cement, quantity: 2, note: "" };
+    // 0017: dal magazzino fisso mai; dal magazzino del cantiere solo sui propri cantieri.
+    expect(h.run(registerConsumption, { values: { siteId: SITE.villa, warehouseId: WH.central, productId: cement, quantity: 2, note: "" }, operationKey: "cc0" }, USER.luca).ok).toBe(false);
+    const villaWh = entrustToSite(h, SITE.villa, cement, 5);
+    const condoWh = entrustToSite(h, SITE.condominio, cement, 5);
+    const values = { siteId: SITE.condominio, warehouseId: condoWh, productId: cement, quantity: 2, note: "" };
     expect(h.run(registerConsumption, { values, operationKey: "cc1" }, USER.luca).ok).toBe(false);
-    const own = { ...values, siteId: SITE.villa };
+    const own = { ...values, siteId: SITE.villa, warehouseId: villaWh };
     expect(h.run(registerConsumption, { values: own, operationKey: "cc2" }, USER.luca).ok).toBe(true);
     const count = h.db.movements.length;
     const again = h.run(registerConsumption, { values: own, operationKey: "cc2" }, USER.luca);

@@ -18,6 +18,7 @@ import {
 } from "@/features/reports/work-entry-import";
 import type { ReportInput } from "@/lib/validation/schemas";
 import { EMP, SITE, USER, WH, p } from "@/lib/seed/ids";
+import { entrustToSite } from "./helpers/entrust";
 
 /**
  * Importazione delle registrazioni degli operai nel rapportino: la logica usata dal form
@@ -98,6 +99,7 @@ const snapshot = (v: ReportInput) => ({ works: v.works, workers: v.workers, prob
 
 describe("Importazione dei lavori degli operai nel rapportino", () => {
   let h: ReturnType<typeof harness>;
+  let siteWh = "";
   const activity = () => h.db.activities.find((a) => a.title === "Muratura nuove partizioni interne")!;
   const entryInput = (over: Partial<WorkEntryInput> = {}): WorkEntryInput => ({
     activityId: activity().id,
@@ -105,7 +107,7 @@ describe("Importazione dei lavori degli operai nel rapportino", () => {
     hours: 6,
     description: "Posati blocchi forati piano terra lato nord",
     materials: [{ productId: CEMENTO, quantity: 4 }],
-    warehouseId: WH.central,
+    warehouseId: siteWh,
     photos: [],
     notes: "",
     operationKey: `op-${++counter}`,
@@ -124,6 +126,8 @@ describe("Importazione dei lavori degli operai nel rapportino", () => {
 
   beforeEach(() => {
     h = harness();
+    // 0017: il materiale del lavoro viene dal magazzino del cantiere, dopo l'affidamento.
+    siteWh = entrustToSite(h, SITE.villa, CEMENTO, 10);
   });
 
   it("un lavoro con 4 sacchi di cemento genera una sola riga da 4 sacchi, senza toccare il magazzino", () => {
@@ -137,7 +141,7 @@ describe("Importazione dei lavori degli operai nel rapportino", () => {
     expect(plan.linkedIds).toEqual([e.id]);
     expect(cementLines(form.values)).toHaveLength(1);
     expect(form.values.materials).toEqual([
-      { id: expect.any(String), productId: CEMENTO, quantity: 4, source: "magazzino", warehouseId: WH.central, movementId: null },
+      { id: expect.any(String), productId: CEMENTO, quantity: 4, source: "affidato", warehouseId: siteWh, employeeId: EMP.giuseppe, movementId: null },
     ]);
     // la riga lavorazione vuota iniziale è sostituita dalla lavorazione importata
     expect(form.values.works).toHaveLength(1);
@@ -227,8 +231,26 @@ describe("Importazione dei lavori degli operai nel rapportino", () => {
     expect(form.values.workers).toEqual([{ employeeId: EMP.giuseppe, hours: 4 }]);
   });
 
+  it("0017: un lavoro dal magazzino fisso si importa come riga storica «Dal magazzino», che l'invio rifiuta", () => {
+    // 0018: un lavoro nuovo dal magazzino fisso è rifiutato già alla registrazione…
+    expect(h.run(registerWork, entryInput({ warehouseId: WH.central, operationKey: "fisso-nuovo" }), USER.giuseppe).ok).toBe(false);
+    // …ma un lavoro storico (registrato prima della 0018) può ancora averlo: lo simuliamo sui dati.
+    const e = confirmedEntry();
+    e.warehouseId = WH.central;
+    const form = memoryForm(newReportValues());
+    applyImportPlan(planWorkEntryImport(h.db, [e], snapshot(form.values), { linkedIds: [], detached: [] }, newId), form.adapter);
+    expect(form.values.materials).toEqual([{ id: expect.any(String), productId: CEMENTO, quantity: 4, source: "magazzino", warehouseId: WH.central, movementId: null }]);
+    const saved = h.run(saveReportDraft, { values: form.values, photos: [], workEntryIds: [e.id] }, USER.luca);
+    expect(saved.ok).toBe(true);
+    const movements0 = h.db.movements.length;
+    const sent = h.run(submitReport, { id: saved.ok ? saved.value.id : "" }, USER.luca);
+    expect(sent.ok).toBe(false);
+    if (!sent.ok) expect(sent.error).toMatch(/Sostituisci la riga con materiale affidato/);
+    expect(h.db.movements.length).toBe(movements0);
+  });
+
   it("flusso completo: registrazione → conferma → importazione → salvataggi → invio = un solo movimento da 4 sacchi", () => {
-    const stock0 = getStock(h.db, CEMENTO, WH.central);
+    const stock0 = getStock(h.db, CEMENTO, siteWh);
     const movements0 = h.db.movements.length;
 
     // 1-2. l'operaio registra 4 sacchi, il capocantiere conferma: nessun movimento
@@ -260,9 +282,9 @@ describe("Importazione dei lavori degli operai nel rapportino", () => {
     // 5. invio: un solo movimento, di 4 sacchi
     expect(h.run(submitReport, { id: reportId }, USER.luca).ok).toBe(true);
     expect(reportMovements(reportId)).toHaveLength(1);
-    expect(reportMovements(reportId)[0]).toMatchObject({ productId: CEMENTO, quantity: 4, type: "scarico_cantiere", fromWarehouseId: WH.central });
+    expect(reportMovements(reportId)[0]).toMatchObject({ productId: CEMENTO, quantity: 4, type: "scarico_cantiere", fromWarehouseId: siteWh });
     expect(h.db.movements.length).toBe(movements0 + 1);
-    expect(getStock(h.db, CEMENTO, WH.central)).toBe(stock0 - 4);
+    expect(getStock(h.db, CEMENTO, siteWh)).toBe(stock0 - 4);
 
     // 6. secondo invio: nessun nuovo movimento
     h.run(submitReport, { id: reportId }, USER.luca);
@@ -287,7 +309,7 @@ describe("Importazione dei lavori degli operai nel rapportino", () => {
     expect(h.run(saveReportDraft, { id: reportId, values: edit.values, photos: [], workEntryIds: relink.linkedIds }, USER.luca).ok).toBe(true);
     expect(h.run(submitReport, { id: reportId }, USER.luca).ok).toBe(true);
     expect(reportMovements(reportId)).toHaveLength(1);
-    expect(getStock(h.db, CEMENTO, WH.central)).toBe(stock0 - 4);
+    expect(getStock(h.db, CEMENTO, siteWh)).toBe(stock0 - 4);
 
     // 9. modifica della quantità a 5: solo la rettifica di +1
     expect(h.run(rejectReport, { id: reportId, reason: "Erano 5" }, USER.admin).ok).toBe(true);
@@ -298,7 +320,7 @@ describe("Importazione dei lavori degli operai nel rapportino", () => {
     expect(h.run(submitReport, { id: reportId }, USER.luca).ok).toBe(true);
     expect(reportMovements(reportId)).toHaveLength(2);
     expect(reportMovements(reportId)[1]).toMatchObject({ productId: CEMENTO, quantity: 1 });
-    expect(getStock(h.db, CEMENTO, WH.central)).toBe(stock0 - 5);
+    expect(getStock(h.db, CEMENTO, siteWh)).toBe(stock0 - 5);
     expect(validateDatabaseIntegrity(h.db)).toEqual([]);
   });
 
