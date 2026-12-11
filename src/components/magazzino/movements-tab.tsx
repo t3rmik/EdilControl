@@ -1,5 +1,6 @@
 "use client";
 
+import { compareMovementGroups } from "@/lib/domain/inventory";
 import { PendingOperations } from "@/components/outbox/pending-operations";
 import { useMemo, useState } from "react";
 import Link from "next/link";
@@ -87,7 +88,7 @@ export function MovementsTab() {
         if (m.occurredAt > g.occurredAt) g.occurredAt = m.occurredAt;
       } else byKey.set(key, { key, operation: op, movements: [m], occurredAt: op?.occurredAt ?? m.occurredAt });
     }
-    return [...byKey.values()].sort((a, b) => b.occurredAt.localeCompare(a.occurredAt));
+    return [...byKey.values()].sort(compareMovementGroups);
   })();
   const exportCsv = () => {
     const headers = ["Data", "Operazione", "Tipo", "Verso", "Codice", "Articolo", "Quantità", "Unità", "Da magazzino", "A magazzino", "Cantiere"];

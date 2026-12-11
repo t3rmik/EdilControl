@@ -144,7 +144,7 @@ export const WAREHOUSE_CLOSED: LabelDef = { label: "Chiuso", tone: "neutral" };
 
 /** Tipi di operazione di magazzino e movimento generato da ogni riga. */
 export const STOCK_OPERATION_KIND: Record<StockOperationKind, LabelDef & { movement: MovementType; hint: string }> = {
-  carico: { label: "Carico cliente", tone: "navy", movement: "carico_iniziale", hint: "Entrata di merce in un magazzino fisso (inventario di apertura, merce ritrovata)" },
+  carico: { label: "Carico cliente", tone: "navy", movement: "carico_iniziale", hint: "Materiale consegnato dal cliente, con il suo DDT" },
   acquisto: { label: "Acquisto", tone: "success", movement: "acquisto", hint: "Merce comprata da un fornitore ed entrata in un magazzino fisso" },
   trasferimento: { label: "Trasferimento", tone: "neutral", movement: "trasferimento", hint: "Da un magazzino fisso a un altro" },
   affidamento: { label: "Affidamento", tone: "info", movement: "affidamento", hint: "Da un magazzino fisso a un furgone, una squadra o un magazzino di cantiere" },

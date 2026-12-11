@@ -277,6 +277,11 @@ describe("Etichette dell'operazione", () => {
     expect(operationLabel({ kind: "affidamento" })).toBe("Affidamento");
   });
 
+  it("suggerimento del tipo «Carico cliente»: solo il materiale del cliente, nessun riferimento ad apertura o merce ritrovata", () => {
+    expect(STOCK_OPERATION_KIND.carico.hint).toBe("Materiale consegnato dal cliente, con il suo DDT");
+    expect(STOCK_OPERATION_KIND.carico.hint).not.toMatch(/apertura|ritrovat/i);
+  });
+
   it("campi DDT: del cliente per il carico, del fornitore per l'acquisto", () => {
     expect(ddtLabels("carico")).toEqual({ number: "Numero DDT del cliente", date: "Data DDT del cliente" });
     expect(ddtLabels("acquisto")).toEqual({ number: "Numero DDT del fornitore", date: "Data DDT" });
