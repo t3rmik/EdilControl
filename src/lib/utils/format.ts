@@ -91,3 +91,22 @@ export function initials(fullName: string): string {
     .map((p) => p[0]?.toUpperCase() ?? "")
     .join("");
 }
+
+const GENERATED_AT = new Intl.DateTimeFormat("it-IT", {
+  timeZone: "Europe/Rome",
+  day: "2-digit",
+  month: "2-digit",
+  year: "numeric",
+  hour: "2-digit",
+  minute: "2-digit",
+  hourCycle: "h23",
+});
+
+/**
+ * «Generato il gg/mm/aaaa hh:mm» sui documenti stampati, sempre nell'ora italiana (Europe/Rome, ora legale
+ * compresa) qualunque sia il fuso del dispositivo.
+ */
+export function formatGeneratedAt(date: Date): string {
+  const parts = Object.fromEntries(GENERATED_AT.formatToParts(date).map((p) => [p.type, p.value]));
+  return `Generato il ${parts.day}/${parts.month}/${parts.year} ${parts.hour}:${parts.minute}`;
+}

@@ -78,6 +78,7 @@ export const READ_TABLES = [
   "equipment",
   "equipment_assignments",
   "warehouses",
+  "warehouse_renames",
   "warehouse_locations",
   "suppliers",
   "product_categories",
@@ -123,6 +124,7 @@ export const COLUMNS: Record<ReadTable, string> = {
   equipment_assignments: "id, equipment_id, site_id, responsible_id, start_date, end_date, note, created_by",
   warehouses:
     "id, name, code, address, is_main, kind, active, closed_at, created_at, responsible_employee_id, plate, site_id, equipment_id",
+  warehouse_renames: "id, warehouse_id, old_name, old_address, new_name, new_address, changed_at",
   warehouse_locations: "id, warehouse_id, parent_id, name, active, created_at",
   suppliers: "id, name, contact_name, phone, email, address, city, vat_number, categories, notes, active, created_at, updated_at",
   product_categories: "id, parent_id, name, active, created_at",
@@ -646,6 +648,9 @@ export function fromRows(rows: ReadRows, ctx: FromRowsContext): DemoDatabase {
     warehouses: rows.warehouses.map((w) => ({
       id: w.id, name: w.name, code: w.code, address: w.address, isMain: w.is_main, kind: w.kind as DemoDatabase["warehouses"][number]["kind"], active: w.active,
       closedAt: w.closed_at, createdAt: w.created_at, responsibleEmployeeId: w.responsible_employee_id, plate: w.plate, siteId: w.site_id, equipmentId: w.equipment_id,
+    })),
+    warehouseRenames: (rows.warehouse_renames ?? []).map((r) => ({
+      id: r.id, warehouseId: r.warehouse_id, oldName: r.old_name, oldAddress: r.old_address, newName: r.new_name, newAddress: r.new_address, changedAt: r.changed_at,
     })),
     locations: rows.warehouse_locations.map((l) => ({ id: l.id, warehouseId: l.warehouse_id, parentId: l.parent_id, name: l.name, active: l.active, createdAt: l.created_at })),
     productLocations: rows.product_locations.map((pl) => ({ productId: pl.product_id, warehouseId: pl.warehouse_id, locationId: pl.location_id })),

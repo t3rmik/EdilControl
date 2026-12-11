@@ -37,6 +37,23 @@ export function isPermanentWarehouse(w: Pick<Warehouse, "kind">): boolean {
   return w.kind === "principale" || w.kind === "deposito";
 }
 
+/**
+ * Nome che il magazzino aveva al momento `at` (operazioni e fogli già registrati): il nome precedente alla prima
+ * rinomina successiva, altrimenti quello attuale. Lo storico (`warehouse_renames`) esiste dalla migrazione 0019:
+ * per le rinomine precedenti non c'è traccia e si mostra il nome attuale.
+ */
+export function warehouseNameAt(db: Pick<DemoDatabase, "warehouses" | "warehouseRenames">, warehouseId: ID, at: string): string | undefined {
+  const w = db.warehouses.find((x) => x.id === warehouseId);
+  if (!w) return undefined;
+  const t = Date.parse(at);
+  let first: { changedAt: string; oldName: string } | undefined;
+  for (const r of db.warehouseRenames) {
+    if (r.warehouseId !== warehouseId || !(Date.parse(r.changedAt) > t)) continue;
+    if (!first || Date.parse(r.changedAt) < Date.parse(first.changedAt)) first = r;
+  }
+  return first ? first.oldName : w.name;
+}
+
 /** Magazzino temporaneo (furgone, squadra, cantiere): riceve materiale solo per affidamento. */
 export function isTemporaryWarehouse(w: Pick<Warehouse, "kind">): boolean {
   return !isPermanentWarehouse(w);

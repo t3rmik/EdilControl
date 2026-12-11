@@ -1,14 +1,35 @@
 "use client";
 
+import { useSyncExternalStore } from "react";
 import Link from "next/link";
 import { ArrowLeft, Printer } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { NotFoundState } from "@/components/shared/misc";
 import { useDb } from "@/store/hooks";
 import { employeeName, userName } from "@/lib/domain/core";
-import { STOCK_OPERATION_KIND, UNIT } from "@/config/labels";
-import { formatDateTime } from "@/lib/utils/format";
+import { UNIT, operationLabel } from "@/config/labels";
+import { formatDateTime, formatGeneratedAt } from "@/lib/utils/format";
+import { warehouseNameAt } from "@/lib/domain/inventory";
 import type { ID } from "@/types/domain";
+
+/**
+ * Momento di generazione del foglio: quando la pagina si apre e di nuovo a ogni stampa (`beforeprint`), non la
+ * data dell'operazione. Sul server (e al primo passaggio di idratazione) è `null`: niente orari di compilazione.
+ */
+let generatedAt: Date | null = null;
+function subscribeGeneratedAt(onChange: () => void) {
+  const refresh = () => {
+    generatedAt = new Date();
+    onChange();
+  };
+  refresh();
+  window.addEventListener("beforeprint", refresh);
+  return () => {
+    window.removeEventListener("beforeprint", refresh);
+    generatedAt = null;
+  };
+}
+const useGeneratedAt = () => useSyncExternalStore(subscribeGeneratedAt, () => generatedAt, () => null);
 
 /**
  * Foglio di affidamento stampabile (A4, «Salva come PDF» dal browser): numero, data, da → a, targa, responsabile,
@@ -16,6 +37,7 @@ import type { ID } from "@/types/domain";
  */
 export function OperationPrintSheet({ id }: { id: ID }) {
   const db = useDb();
+  const stamp = useGeneratedAt();
   const op = db.stockOperations.find((o) => o.id === id);
   if (!op) return <NotFoundState what="operazione" gender="f" backHref="/magazzino?tab=movimenti" backLabel="Movimenti" />;
 
@@ -25,6 +47,8 @@ export function OperationPrintSheet({ id }: { id: ID }) {
   const wh = (wid: ID | null) => (wid ? db.warehouses.find((w) => w.id === wid) : undefined);
   const from = wh(op.fromWarehouseId);
   const to = wh(op.toWarehouseId);
+  // Nome in vigore alla data dell'operazione (storico delle rinomine, 0019), non quello di oggi.
+  const nameAt = (wid: ID | null) => (wid ? warehouseNameAt(db, wid, op.occurredAt) : undefined);
   const temp = op.kind === "rientro" ? from : to;
   const site = op.siteId ? db.sites.find((s) => s.id === op.siteId) : null;
   const responsible = op.employeeId ?? temp?.responsibleEmployeeId ?? null;
@@ -39,12 +63,14 @@ export function OperationPrintSheet({ id }: { id: ID }) {
         <Button onClick={() => window.print()}><Printer /> Stampa / Salva come PDF</Button>
       </div>
 
-      <article className="rounded-md border bg-white p-5 print:rounded-none print:border-0 print:p-0">
+      {/* In stampa il foglio occupa l'altezza utile di una pagina A4 (297 − 2×14 mm, con margine): la riga
+          «Generato il» sta in basso a destra senza spingere su una seconda pagina. */}
+      <article className="flex flex-col rounded-md border bg-white p-5 print:min-h-[262mm] print:rounded-none print:border-0 print:p-0">
         <header className="flex flex-wrap items-start justify-between gap-3 border-b border-black/60 pb-3">
           <div>
             {org && <p className="text-xs uppercase tracking-wide">{org}</p>}
             <h1 className="text-lg font-bold">{title}</h1>
-            <p>{STOCK_OPERATION_KIND[op.kind].label}</p>
+            <p>{operationLabel(op)}</p>
           </div>
           <div className="text-right">
             <p className="font-mono text-base font-bold">{op.number}</p>
@@ -53,8 +79,8 @@ export function OperationPrintSheet({ id }: { id: ID }) {
         </header>
 
         <dl className="grid grid-cols-1 gap-x-6 gap-y-1.5 py-3 sm:grid-cols-2 print:grid-cols-2">
-          <div><dt className="text-xs uppercase">Da</dt><dd className="font-semibold">{from?.name ?? "—"}</dd></div>
-          <div><dt className="text-xs uppercase">A</dt><dd className="font-semibold">{to?.name ?? "—"}</dd></div>
+          <div><dt className="text-xs uppercase">Da</dt><dd className="font-semibold">{nameAt(op.fromWarehouseId) ?? "—"}</dd></div>
+          <div><dt className="text-xs uppercase">A</dt><dd className="font-semibold">{nameAt(op.toWarehouseId) ?? "—"}</dd></div>
           <div><dt className="text-xs uppercase">Targa</dt><dd className="font-mono font-semibold">{op.plateSnapshot ?? temp?.plate ?? "—"}</dd></div>
           <div><dt className="text-xs uppercase">Responsabile</dt><dd className="font-semibold">{employeeName(db, responsible)}</dd></div>
           {site && <div><dt className="text-xs uppercase">Cantiere</dt><dd className="font-semibold">{site.name}</dd></div>}
@@ -102,7 +128,10 @@ export function OperationPrintSheet({ id }: { id: ID }) {
           </div>
         </section>
 
-        <p className="mt-8 text-[10px]">Documento interno, non è un DDT.</p>
+        <footer className="mt-auto flex flex-wrap items-end justify-between gap-x-4 gap-y-1 pt-8 text-[10px]">
+          <p>Documento interno, non è un DDT.</p>
+          <p className="ml-auto text-right tabular" data-testid="generated-at">{stamp ? formatGeneratedAt(stamp) : ""}</p>
+        </footer>
       </article>
     </div>
   );

@@ -193,6 +193,20 @@ export const locationSchema = z.object({
 });
 export type LocationInput = z.infer<typeof locationSchema>;
 
+/** 0019: rinomina di un magazzino fisso (solo nome e indirizzo). */
+export const renameWarehouseSchema = z.object({
+  id: req("Magazzino"),
+  name: req("Nome").max(80, tooLong("Nome", 80)),
+  address: text("Indirizzo", 200),
+});
+export type RenameWarehouseInput = z.infer<typeof renameWarehouseSchema>;
+
+/** 0019: rinomina di un'ubicazione (40 caratteri) o di una categoria (80). */
+export const renameLocationSchema = z.object({ id: req("Ubicazione"), name: req("Nome").max(40, tooLong("Nome", 40)) });
+export const renameCategorySchema = z.object({ id: req("Categoria"), name: req("Nome").max(80, tooLong("Nome", 80)) });
+export type RenameInput = { id: string; name: string };
+export type SetActiveInput = { id: string; active: boolean };
+
 export const productLocationSchema = z.object({
   productId: req("Prodotto"),
   warehouseId: req("Magazzino"),

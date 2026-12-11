@@ -2341,6 +2341,58 @@ export type Database = {
           },
         ];
       };
+      report_save_requests: {
+        Row: {
+          organization_id: string;
+          operation_key: string;
+          report_id: string;
+          content_hash: string;
+          profile_id: string;
+          result: Json;
+          created_at: string;
+        };
+        Insert: {
+          organization_id: string;
+          operation_key: string;
+          report_id: string;
+          content_hash: string;
+          profile_id: string;
+          result: Json;
+          created_at?: string;
+        };
+        Update: {
+          organization_id?: string;
+          operation_key?: string;
+          report_id?: string;
+          content_hash?: string;
+          profile_id?: string;
+          result?: Json;
+          created_at?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "report_save_requests_organization_id_fkey";
+            columns: ["organization_id"];
+            isOneToOne: false;
+            referencedRelation: "organizations";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "report_save_requests_profile_id_fkey";
+            columns: ["profile_id"];
+            isOneToOne: false;
+            referencedRelation: "profiles";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "report_save_requests_report_id_fkey";
+            columns: ["report_id"];
+            isOneToOne: false;
+            referencedRelation: "daily_reports";
+            referencedColumns: ["id"];
+          },
+        ];
+      };
       report_submissions: {
         Row: {
           organization_id: string;
@@ -3162,6 +3214,64 @@ export type Database = {
           },
         ];
       };
+      warehouse_renames: {
+        Row: {
+          id: string;
+          organization_id: string;
+          warehouse_id: string;
+          old_name: string;
+          old_address: string;
+          new_name: string;
+          new_address: string;
+          changed_at: string;
+          profile_id: string | null;
+        };
+        Insert: {
+          id?: string;
+          organization_id: string;
+          warehouse_id: string;
+          old_name: string;
+          old_address: string;
+          new_name: string;
+          new_address: string;
+          changed_at?: string;
+          profile_id?: string | null;
+        };
+        Update: {
+          id?: string;
+          organization_id?: string;
+          warehouse_id?: string;
+          old_name?: string;
+          old_address?: string;
+          new_name?: string;
+          new_address?: string;
+          changed_at?: string;
+          profile_id?: string | null;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "warehouse_renames_organization_id_fkey";
+            columns: ["organization_id"];
+            isOneToOne: false;
+            referencedRelation: "organizations";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "warehouse_renames_profile_id_fkey";
+            columns: ["profile_id"];
+            isOneToOne: false;
+            referencedRelation: "profiles";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "warehouse_renames_warehouse_same_org";
+            columns: ["organization_id", "warehouse_id"];
+            isOneToOne: false;
+            referencedRelation: "warehouses";
+            referencedColumns: ["organization_id", "id"];
+          },
+        ];
+      };
       warehouses: {
         Row: {
           id: string;
@@ -3242,6 +3352,227 @@ export type Database = {
           },
         ];
       };
+      work_entries: {
+        Row: {
+          id: string;
+          organization_id: string;
+          number: string;
+          site_id: string;
+          activity_id: string;
+          employee_id: string;
+          author_id: string;
+          date: string;
+          description: string;
+          hours: number;
+          progress_before: number;
+          progress_after: number;
+          warehouse_id: string | null;
+          materials: Json;
+          photo_ids: string[];
+          notes: string;
+          status: string;
+          correction_reason: string;
+          reviewed_at: string | null;
+          reviewed_by: string | null;
+          report_id: string | null;
+          operation_key: string;
+          content_hash: string;
+          event_seq: number;
+          created_at: string;
+          updated_at: string;
+        };
+        Insert: {
+          id?: string;
+          organization_id: string;
+          number: string;
+          site_id: string;
+          activity_id: string;
+          employee_id: string;
+          author_id: string;
+          date?: string;
+          description: string;
+          hours: number;
+          progress_before: number;
+          progress_after: number;
+          warehouse_id?: string | null;
+          materials?: Json;
+          photo_ids?: string[];
+          notes?: string;
+          status?: string;
+          correction_reason?: string;
+          reviewed_at?: string | null;
+          reviewed_by?: string | null;
+          report_id?: string | null;
+          operation_key: string;
+          content_hash: string;
+          event_seq?: number;
+          created_at?: string;
+          updated_at?: string;
+        };
+        Update: {
+          id?: string;
+          organization_id?: string;
+          number?: string;
+          site_id?: string;
+          activity_id?: string;
+          employee_id?: string;
+          author_id?: string;
+          date?: string;
+          description?: string;
+          hours?: number;
+          progress_before?: number;
+          progress_after?: number;
+          warehouse_id?: string | null;
+          materials?: Json;
+          photo_ids?: string[];
+          notes?: string;
+          status?: string;
+          correction_reason?: string;
+          reviewed_at?: string | null;
+          reviewed_by?: string | null;
+          report_id?: string | null;
+          operation_key?: string;
+          content_hash?: string;
+          event_seq?: number;
+          created_at?: string;
+          updated_at?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "work_entries_activity_id_fkey";
+            columns: ["activity_id"];
+            isOneToOne: false;
+            referencedRelation: "activities";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "work_entries_author_id_fkey";
+            columns: ["author_id"];
+            isOneToOne: false;
+            referencedRelation: "profiles";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "work_entries_employee_id_fkey";
+            columns: ["employee_id"];
+            isOneToOne: false;
+            referencedRelation: "employees";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "work_entries_organization_id_fkey";
+            columns: ["organization_id"];
+            isOneToOne: false;
+            referencedRelation: "organizations";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "work_entries_report_id_fkey";
+            columns: ["report_id"];
+            isOneToOne: false;
+            referencedRelation: "daily_reports";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "work_entries_reviewed_by_fkey";
+            columns: ["reviewed_by"];
+            isOneToOne: false;
+            referencedRelation: "profiles";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "work_entries_site_id_fkey";
+            columns: ["site_id"];
+            isOneToOne: false;
+            referencedRelation: "sites";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "work_entries_warehouse_id_fkey";
+            columns: ["warehouse_id"];
+            isOneToOne: false;
+            referencedRelation: "warehouses";
+            referencedColumns: ["id"];
+          },
+        ];
+      };
+      work_entry_events: {
+        Row: {
+          id: string;
+          organization_id: string;
+          work_entry_id: string;
+          seq: number;
+          at: string;
+          profile_id: string;
+          action: string;
+          note: string;
+          before: Json | null;
+          after: Json | null;
+          report_id: string | null;
+          event_key: string;
+          content_hash: string;
+        };
+        Insert: {
+          id?: string;
+          organization_id: string;
+          work_entry_id: string;
+          seq: number;
+          at?: string;
+          profile_id: string;
+          action: string;
+          note?: string;
+          before?: Json | null;
+          after?: Json | null;
+          report_id?: string | null;
+          event_key: string;
+          content_hash: string;
+        };
+        Update: {
+          id?: string;
+          organization_id?: string;
+          work_entry_id?: string;
+          seq?: number;
+          at?: string;
+          profile_id?: string;
+          action?: string;
+          note?: string;
+          before?: Json | null;
+          after?: Json | null;
+          report_id?: string | null;
+          event_key?: string;
+          content_hash?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "work_entry_events_organization_id_fkey";
+            columns: ["organization_id"];
+            isOneToOne: false;
+            referencedRelation: "organizations";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "work_entry_events_profile_id_fkey";
+            columns: ["profile_id"];
+            isOneToOne: false;
+            referencedRelation: "profiles";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "work_entry_events_report_id_fkey";
+            columns: ["report_id"];
+            isOneToOne: false;
+            referencedRelation: "daily_reports";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "work_entry_events_work_entry_id_fkey";
+            columns: ["work_entry_id"];
+            isOneToOne: false;
+            referencedRelation: "work_entries";
+            referencedColumns: ["id"];
+          },
+        ];
+      };
     };
     Views: { [_ in never]: never };
     Functions: {
@@ -3317,6 +3648,18 @@ export type Database = {
         Args: { p: Json };
         Returns: Json;
       };
+      rename_location: {
+        Args: { p_location: string; p_name: string };
+        Returns: boolean;
+      };
+      rename_product_category: {
+        Args: { p_category: string; p_name: string };
+        Returns: boolean;
+      };
+      rename_warehouse: {
+        Args: { p_warehouse: string; p_name: string; p_address: string };
+        Returns: boolean;
+      };
       reopen_daily_report: {
         Args: { p_report: string };
         Returns: undefined;
@@ -3332,6 +3675,14 @@ export type Database = {
       save_daily_report: {
         Args: { p: Json };
         Returns: Json;
+      };
+      set_location_active: {
+        Args: { p_location: string; p_active: boolean };
+        Returns: boolean;
+      };
+      set_product_category_active: {
+        Args: { p_category: string; p_active: boolean };
+        Returns: boolean;
       };
       set_product_location: {
         Args: { p_product: string; p_warehouse: string; p_location: string };

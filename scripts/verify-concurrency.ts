@@ -49,7 +49,10 @@ const USERS = {
   admin: { auth: "a0000000-0000-4000-8000-000000000001", profile: "de000000-0001-4000-8000-000000000001" },
   luca: { auth: "a0000000-0000-4000-8000-000000000002", profile: "de000000-0001-4000-8000-000000000002" },
   giuseppe: { auth: "a0000000-0000-4000-8000-000000000004", profile: "de000000-0001-4000-8000-000000000004" },
+  // Titolare di un'organizzazione di prova senza magazzino principale (scenario 11, 0019).
+  orgc: { auth: "c0000000-0000-4000-8000-0000000000aa", profile: "c0000000-0000-4000-8000-0000000000ab" },
 } as const;
+const ORG_C = "c0000000-0000-4000-8000-000000000001";
 const ACT_GIUSEPPE = "de000000-0007-4000-8000-000000000003";
 type Who = keyof typeof USERS | null;
 
@@ -127,6 +130,8 @@ async function main() {
   await ok(SUPABASE_DEFAULT_GRANTS);
   for (const f of migrationFiles()) await ok(readMigration(f));
   await ok(readFileSync(join(process.cwd(), "supabase", "seed.sql"), "utf8"));
+  await ok(`insert into organizations (id, name) values ('${ORG_C}', 'Impresa C (prova)');
+    insert into profiles (id, organization_id, full_name, role) values ('${USERS.orgc.profile}', '${ORG_C}', 'Titolare impresa C', 'admin');`);
   for (const u of Object.values(USERS)) {
     await ok(`insert into auth.users (id) values ('${u.auth}'); update profiles set user_id = '${u.auth}' where id = '${u.profile}';`);
   }
@@ -338,6 +343,18 @@ async function main() {
   ]);
   check("carico misto (invii, salvataggi con lavori, registrazioni): nessun errore né deadlock", mixed10.every((r) => r.code === 0), mixed10.map(ecode).join(" / "));
   check("nessuna giacenza negativa", (await negatives()) === 0);
+
+  // 11. Chiusure concorrenti degli ultimi due magazzini fissi (0019) ---------------------------------
+  console.log("\n11. Due chiusure concorrenti degli ultimi due magazzini fissi (organizzazione senza principale)");
+  const c1 = await ok(`select public.create_warehouse('{"kind":"deposito","name":"C Deposito 1","code":"C-1"}'::jsonb);`, "orgc");
+  const c2 = await ok(`select public.create_warehouse('{"kind":"deposito","name":"C Deposito 2","code":"C-2"}'::jsonb);`, "orgc");
+  const [a11, b11] = await Promise.all([
+    psql(`begin; select public.close_warehouse('${c1}'); select pg_sleep(1.5); commit;`, "orgc"),
+    psql(`select public.close_warehouse('${c2}');`, "orgc", 300),
+  ]);
+  const active11 = Number(await ok(`select count(*) from warehouses where organization_id = '${ORG_C}' and active;`));
+  check("una chiusura riesce, l'altra attende il lock e riceve EC_STATO; resta un magazzino fisso attivo",
+    ecode(a11) === "ok" && ecode(b11) === "EC_STATO" && b11.ms >= 1000 && active11 === 1, `${ecode(a11)} / ${ecode(b11)} (${b11.ms} ms), attivi ${active11}`);
 }
 
 main()

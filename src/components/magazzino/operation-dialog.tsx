@@ -30,7 +30,7 @@ import { useActions, useCurrentUser, useDb } from "@/store/hooks";
 import { employeeName } from "@/lib/domain/core";
 import { Checkbox } from "@/components/ui/checkbox";
 import { useOperationKey } from "@/hooks/use-operation-key";
-import { STOCK_OPERATION_KIND, UNIT } from "@/config/labels";
+import { STOCK_OPERATION_KIND, UNIT, ddtLabels } from "@/config/labels";
 import type { StockOperationInput } from "@/lib/validation/schemas";
 import type { ID, StockOperationKind } from "@/types/domain";
 import { formatQty } from "@/lib/utils/format";
@@ -58,6 +58,7 @@ interface Header {
 const NEEDS_SITE: StockOperationKind[] = ["consumo", "reso_cantiere"];
 const NEEDS_SUPPLIER: StockOperationKind[] = ["acquisto", "reso_fornitore"];
 const HAS_DDT: StockOperationKind[] = ["carico", "acquisto"];
+
 /** Destinazione «nuovo magazzino di cantiere» dell'affidamento: il server lo crea al primo affidamento. */
 const SITE_PREFIX = "site:";
 /** Operazioni con il foglio di affidamento stampabile. */
@@ -418,10 +419,10 @@ export function OperationDialog({
               )}
               {HAS_DDT.includes(header.kind) && (
                 <>
-                  <Field label="Numero DDT del fornitore" htmlFor="op-ddt" hint={header.presetRef ? `Attuale: ${header.presetRef}` : undefined}>
+                  <Field label={ddtLabels(header.kind).number} htmlFor="op-ddt" hint={header.presetRef ? `Attuale: ${header.presetRef}` : undefined}>
                     <Input id="op-ddt" maxLength={40} value={header.ddtNumber} onChange={(e) => setHeader((h) => ({ ...h, ddtNumber: e.target.value, presetRef: null }))} placeholder="Es. 1234/A" />
                   </Field>
-                  <Field label="Data DDT" htmlFor="op-ddt-date">
+                  <Field label={ddtLabels(header.kind).date} htmlFor="op-ddt-date">
                     <Input id="op-ddt-date" type="date" value={header.ddtDate} onChange={(e) => setHeader((h) => ({ ...h, ddtDate: e.target.value, presetRef: null }))} />
                   </Field>
                 </>

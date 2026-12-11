@@ -3,7 +3,7 @@
 import { useEffect, useState } from "react";
 import { toast } from "sonner";
 import Link from "next/link";
-import { Building, Check, Database, Download, HardDrive, KeyRound, LogOut, Mail, MessageSquare, PlugZap, RotateCcw, Sparkles, UserCog } from "lucide-react";
+import { Building, Check, Database, Download, HardDrive, KeyRound, LogOut, Mail, MessageSquare, PlugZap, RotateCcw, SlidersHorizontal, Sparkles, UserCog } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { PageHeader } from "@/components/shared/page-header";
 import { SectionCard, InfoItem } from "@/components/shared/section-card";
@@ -186,6 +186,18 @@ export function SettingsView() {
             })}
           </ul>
         </SectionCard>
+        )}
+
+        {can("warehouses.manage") && can("inventory.manage") && (
+          <SectionCard
+            className="min-w-0"
+            title={<span className="flex items-center gap-2"><SlidersHorizontal className="size-4" /> Magazzino</span>}
+            description="Magazzini fissi, ubicazioni e categorie degli articoli: crea, rinomina, disattiva."
+          >
+            <Button asChild variant="outline" className="w-full sm:w-auto">
+              <Link href="/impostazioni/magazzino">Apri le impostazioni del magazzino</Link>
+            </Button>
+          </SectionCard>
         )}
 
         <SectionCard className="min-w-0" title={<span className="flex items-center gap-2"><Building className="size-4" /> Azienda</span>}>

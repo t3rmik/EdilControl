@@ -32,8 +32,8 @@ import { applyMovements, type MovementDraft } from "@/lib/domain/inventory";
 import { syncAlerts } from "@/features/notifications/alerts";
 import { EMP, EQ_FURGONE, ORG_ID, SITE, SUP, TABLE, USER, WH, demoId, p } from "./ids";
 
-/** Versione dello schema demo. v3: magazzini con tipo, ubicazioni e operazioni; v4: categorie; v5: conte di fine giornata. */
-export const SCHEMA_VERSION = 5;
+/** Versione dello schema demo. v3: magazzini con tipo, ubicazioni e operazioni; v4: categorie; v5: conte di fine giornata; v6: storico dei nomi dei magazzini. */
+export const SCHEMA_VERSION = 6;
 
 /**
  * Crea il database dimostrativo di "Impresa Edile Demo".
@@ -266,7 +266,7 @@ export function createDemoDatabase(now: Date = new Date()): DemoDatabase {
       email: "info@impresaedile-demo.example",
     },
     users, employees, siteAssignments, sites,
-    issues: [], activities: [], dailyReports: [], workEntries: [], photos: [], warehouses, locations, productLocations, products, productCategories,
+    issues: [], activities: [], dailyReports: [], workEntries: [], photos: [], warehouses, warehouseRenames: [], locations, productLocations, products, productCategories,
     movements: [], stockOperations: [], stockCounts: [], materialRequests: [], suppliers, purchaseOrders: [], equipment: [],
     equipmentAssignments: [], documents: [], expenses: [], notifications: [], auditLogs: [],
     counters,

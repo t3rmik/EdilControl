@@ -144,7 +144,7 @@ export const WAREHOUSE_CLOSED: LabelDef = { label: "Chiuso", tone: "neutral" };
 
 /** Tipi di operazione di magazzino e movimento generato da ogni riga. */
 export const STOCK_OPERATION_KIND: Record<StockOperationKind, LabelDef & { movement: MovementType; hint: string }> = {
-  carico: { label: "Carico", tone: "navy", movement: "carico_iniziale", hint: "Entrata di merce in un magazzino fisso (inventario di apertura, merce ritrovata)" },
+  carico: { label: "Carico cliente", tone: "navy", movement: "carico_iniziale", hint: "Entrata di merce in un magazzino fisso (inventario di apertura, merce ritrovata)" },
   acquisto: { label: "Acquisto", tone: "success", movement: "acquisto", hint: "Merce comprata da un fornitore ed entrata in un magazzino fisso" },
   trasferimento: { label: "Trasferimento", tone: "neutral", movement: "trasferimento", hint: "Da un magazzino fisso a un altro" },
   affidamento: { label: "Affidamento", tone: "info", movement: "affidamento", hint: "Da un magazzino fisso a un furgone, una squadra o un magazzino di cantiere" },
@@ -154,6 +154,30 @@ export const STOCK_OPERATION_KIND: Record<StockOperationKind, LabelDef & { movem
   reso_fornitore: { label: "Reso a fornitore", tone: "danger", movement: "reso_fornitore", hint: "Merce restituita al fornitore da un magazzino fisso" },
   reso_cantiere: { label: "Reso da cantiere", tone: "info", movement: "reso_cantiere", hint: "Materiale consegnato a un cantiere che rientra in un magazzino fisso" },
 };
+
+/**
+ * Riferimento documento con cui l'inventario iniziale registra la sua operazione di tipo `carico`
+ * (`import_initial_inventory`, migrazione 0015, e `importInitialInventory` in demo).
+ */
+export const INITIAL_INVENTORY_REF = "Inventario iniziale";
+
+/**
+ * Nome di un'operazione registrata, per tutte le schermate. Il tipo `carico` copre due cose diverse:
+ * l'inventario iniziale (scorta di apertura) e il carico di merce del cliente; solo il secondo è «Carico cliente».
+ * Le chiavi, l'SQL e il movimento (`carico_iniziale`) non cambiano.
+ */
+export function operationLabel(op: { kind: StockOperationKind; documentRef?: string | null }): string {
+  if (op.kind === "carico" && op.documentRef === INITIAL_INVENTORY_REF) return INITIAL_INVENTORY_REF;
+  return STOCK_OPERATION_KIND[op.kind].label;
+}
+
+/**
+ * Testi dei campi DDT: nel carico la merce arriva dal cliente (DDT del cliente), nell'acquisto dal fornitore.
+ * Solo testi: chiavi, payload e SQL restano quelli di sempre (`ddtNumber`, `ddtDate`, `document_ref`).
+ */
+export function ddtLabels(kind: StockOperationKind | null | undefined): { number: string; date: string } {
+  return kind === "carico" ? { number: "Numero DDT del cliente", date: "Data DDT del cliente" } : { number: "Numero DDT del fornitore", date: "Data DDT" };
+}
 
 /** Etichetta del vecchio campo di testo libero `Product.location`, sostituito dalle ubicazioni dei magazzini. */
 export const PRODUCT_LEGACY_LOCATION_LABEL = "Nota ubicazione (vecchia)";

@@ -17,10 +17,19 @@ import type { Action } from "@/lib/domain/core";
 import type { ReadTable } from "@/repositories/supabase/mappers";
 import type { ManualMovementInput, StockCountInput, StockOperationInput, WarehouseInput } from "@/lib/validation/schemas";
 import { createProduct, updateProduct, registerConsumption, registerManualMovement } from "@/features/inventory/service";
-import { closeWarehouse, createLocation, createWarehouse, setProductLocation, setWarehouseResponsible } from "@/features/inventory/warehouses";
+import {
+  closeWarehouse,
+  createLocation,
+  createWarehouse,
+  renameLocation,
+  renameWarehouse,
+  setLocationActive,
+  setProductLocation,
+  setWarehouseResponsible,
+} from "@/features/inventory/warehouses";
 import { registerStockCount, type StockCountResult } from "@/features/inventory/temporary";
 import { registerStockOperation } from "@/features/inventory/operations";
-import { createProductCategory } from "@/features/inventory/categories";
+import { createProductCategory, renameProductCategory, setProductCategoryActive } from "@/features/inventory/categories";
 import { importInitialInventory, importPayload, type InitialInventoryResult } from "@/features/inventory/import-csv";
 import { receiveOrder } from "@/features/procurement/orders";
 import { deliverRequest } from "@/features/procurement/requests";
@@ -331,6 +340,59 @@ const categoryCreate: CommandFor<typeof createProductCategory> = {
   },
 };
 
+// 0019 — Impostazioni › Magazzino: rinomina e disattivazione. Solo online (non in coda): sono decisioni del
+// titolare da ufficio, il server ricontrolla ruolo, nomi tra fratelli e stato del padre.
+
+/** Payload di `rename_warehouse`: solo nome e indirizzo (tipo, codice, targa e responsabile non cambiano). */
+export function renameWarehousePayload(v: { id: string; name: string; address: string }): Record<string, unknown> {
+  return { p_warehouse: v.id, p_name: v.name.trim(), p_address: v.address.trim() };
+}
+
+const warehouseRename: CommandFor<typeof renameWarehouse> = {
+  name: "warehouses.rename",
+  reload: ["warehouses", "warehouse_renames"],
+  async send(w, { input }) {
+    const changed = await w.rpc("rename_warehouse", renameWarehousePayload(input));
+    return { value: { changed: changed === true } };
+  },
+};
+
+const locationRename: CommandFor<typeof renameLocation> = {
+  name: "locations.rename",
+  reload: ["warehouse_locations"],
+  async send(w, { input }) {
+    const changed = await w.rpc("rename_location", { p_location: input.id, p_name: input.name.trim() });
+    return { value: { changed: changed === true } };
+  },
+};
+
+const locationActive: CommandFor<typeof setLocationActive> = {
+  name: "locations.active",
+  reload: ["warehouse_locations"],
+  async send(w, { input, local }) {
+    const changed = await w.rpc("set_location_active", { p_location: input.id, p_active: input.active });
+    return { value: { changed: changed === true, children: local.value.children } };
+  },
+};
+
+const categoryRename: CommandFor<typeof renameProductCategory> = {
+  name: "categories.rename",
+  reload: ["product_categories"],
+  async send(w, { input }) {
+    const changed = await w.rpc("rename_product_category", { p_category: input.id, p_name: input.name.trim() });
+    return { value: { changed: changed === true } };
+  },
+};
+
+const categoryActive: CommandFor<typeof setProductCategoryActive> = {
+  name: "categories.active",
+  reload: ["product_categories"],
+  async send(w, { input, local }) {
+    const changed = await w.rpc("set_product_category_active", { p_category: input.id, p_active: input.active });
+    return { value: { changed: changed === true, children: local.value.children } };
+  },
+};
+
 /** Inventario iniziale: online (operazione del titolare da ufficio), tutto o niente sul server. */
 const inventoryImport: CommandFor<typeof importInitialInventory> = {
   name: "inventory.import",
@@ -609,6 +671,11 @@ export const REMOTE_COMMANDS: ReadonlyMap<AnyAction, AnyCommand> = new Map<AnyAc
   [registerStockCount, stockCount],
   [setProductLocation, productLocationSet],
   [createProductCategory, categoryCreate],
+  [renameWarehouse, warehouseRename],
+  [renameLocation, locationRename],
+  [setLocationActive, locationActive],
+  [renameProductCategory, categoryRename],
+  [setProductCategoryActive, categoryActive],
   [importInitialInventory, inventoryImport],
   [registerStockOperation, stockOperation],
   [registerManualMovement, manualMovement],

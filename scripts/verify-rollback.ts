@@ -56,6 +56,12 @@ const CASES: Case[] = [
       values ('${ORG}', 'LAV-PROVA-001', '${SITE_VILLA}', 'de000000-0007-4000-8000-000000000003', '${EMP_GIUSEPPE}',
               'de000000-0001-4000-8000-000000000004', 'Lavoro di prova', 4, 80, 85, 'lav:prova-rollback', 'x');`,
   },
+  {
+    migration: "20261210000019",
+    rollback: "docs/rollback/0019_rinomina_disattiva.sql",
+    // Un magazzino rinominato: lo storico dei nomi non si cancella, il rollback deve rifiutarsi.
+    data: `update public.warehouses set address = 'Via rollback 1' where organization_id = '${ORG}' and kind = 'deposito';`,
+  },
 ];
 
 let passed = 0;

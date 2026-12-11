@@ -17,6 +17,7 @@ import {
   PackagePlus,
   Settings,
   ShieldCheck,
+  SlidersHorizontal,
   ShoppingCart,
   TriangleAlert,
   Truck,
@@ -120,6 +121,7 @@ export const NAV_GROUPS: NavGroup[] = [
       { href: "/profilo", label: "Profilo", icon: UserRound, roles: ["capocantiere"] },
       { href: "/impostazioni", label: "Impostazioni", icon: Settings },
       { href: "/impostazioni/utenti", label: "Gestione utenti", icon: ShieldCheck, permission: "settings.manage" },
+      { href: "/impostazioni/magazzino", label: "Impostazioni magazzino", icon: SlidersHorizontal, permission: "warehouses.manage" },
     ],
   },
   {

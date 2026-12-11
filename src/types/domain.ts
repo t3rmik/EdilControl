@@ -414,6 +414,20 @@ export interface Warehouse {
 }
 
 /**
+ * Cambio di nome o indirizzo di un magazzino fisso (0019, registro immutabile `warehouse_renames`).
+ * Serve a mostrare sui documenti il nome in vigore alla data dell'operazione.
+ */
+export interface WarehouseRename {
+  id: ID;
+  warehouseId: ID;
+  oldName: string;
+  oldAddress: string;
+  newName: string;
+  newAddress: string;
+  changedAt: ISODateTime;
+}
+
+/**
  * Ubicazione fisica dentro un magazzino (es. «Scaffale A» → «A1»). Al massimo due livelli:
  * una sotto-ubicazione ha come padre un'ubicazione di primo livello dello stesso magazzino.
  * Il nome è unico tra le ubicazioni con lo stesso padre (senza distinzione tra maiuscole e minuscole).
@@ -916,6 +930,8 @@ export interface DemoDatabase {
   workEntries: WorkEntry[];
   photos: PhotoRecord[];
   warehouses: Warehouse[];
+  /** Storico dei nomi dei magazzini (dalla versione 6). */
+  warehouseRenames: WarehouseRename[];
   /** Ubicazioni dei magazzini (dalla versione 3). */
   locations: WarehouseLocation[];
   /** Ubicazione di ogni articolo per magazzino (dalla versione 3). */

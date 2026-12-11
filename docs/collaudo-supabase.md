@@ -918,10 +918,42 @@ select operation_key, report_id from report_save_requests order by created_at de
 
 **Rollback:** `docs/rollback/0018_lavori_operai.sql` (si rifiuta se una delle tre tabelle ha righe; la 0017 resta).
 
+## 14. Migrazione 0019: Impostazioni › Magazzino
+
+Applica la 0019 **dopo** la 0018 dal SQL Editor. Controlli:
+
+```sql
+select proname, prosecdef, proconfig from pg_proc
+ where proname in ('rename_warehouse','close_warehouse','rename_location','set_location_active',
+                   'rename_product_category','set_product_category_active','log_warehouse_rename');
+select grantee, privilege_type from information_schema.role_table_grants
+ where table_name = 'warehouses' and grantee = 'authenticated' and privilege_type = 'UPDATE';     -- atteso: nessuna riga
+select distinct grantee, privilege_type from information_schema.column_privileges
+ where table_name = 'warehouses' and grantee = 'authenticated' and privilege_type = 'UPDATE';     -- atteso: nessuna riga
+select tgname from pg_trigger where tgrelid = 'public.warehouse_renames'::regclass and not tgisinternal;
+```
+
+Attese sette funzioni con `prosecdef = true` e `search_path=public`; su `warehouse_renames` i trigger di
+immutabilità (UPDATE, DELETE, TRUNCATE).
+
+Prova a mano (utenti di prova, dati inventati): da titolare apri Impostazioni › Magazzino, rinomina un deposito,
+crea «Scaffale prova» con due sotto-ubicazioni, disattivalo (la conferma dice «2 sotto-ubicazioni») e riattivalo
+(le figlie restano disattivate); prova a chiudere il magazzino principale (rifiutato). Da capocantiere la pagina
+mostra «Sezione non disponibile» e `select rename_location('<id>', 'x')` risponde `EC_PERMESSO`. Controllo:
+
+```sql
+select old_name, new_name, changed_at from warehouse_renames order by changed_at desc limit 5;
+select action, details from audit_logs where action like 'ubicazione.%' or action like 'magazzino.rinominato'
+ order by at desc limit 5;
+```
+
+**Rollback:** `docs/rollback/0019_rinomina_disattiva.sql` (si rifiuta se `warehouse_renames` ha righe;
+ricrea `close_warehouse` della 0007 e ridà l'`UPDATE` diretto della 0006; nomi e stati già cambiati restano).
+
 ## Limiti di questa versione
 
-- **Scritture solo per magazzino e rapportini**: articoli (crea, modifica, disattiva), ubicazioni (comandi
-  pronti, senza schermata), operazioni e movimenti di magazzino, magazzini temporanei (creazione,
+- **Scritture solo per magazzino e rapportini**: articoli (crea, modifica, disattiva), ubicazioni e categorie
+  (Impostazioni › Magazzino, 0019), magazzini fissi (creazione, rinomina, chiusura), operazioni e movimenti di magazzino, magazzini temporanei (creazione,
   responsabile, chiusura) e conte, consumi, ricevimento degli ordini, consegna delle richieste, bozza e
   invio del rapportino. Tutto il resto (compresi i Mezzi) risponde «Disponibile a breve».
   Senza rete vanno in coda solo consumi, movimenti, operazioni di magazzino, conte e il rapportino; articoli,
