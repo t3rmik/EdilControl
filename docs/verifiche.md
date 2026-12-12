@@ -160,7 +160,22 @@ registrazione, correzione e revisione, sequenza degli eventi, immutabilità di e
 TRUNCATE), nessuna scrittura diretta, collegamento e scollegamento, doppio collegamento, errore durante il
 collegamento con rollback completo (stato SQL confrontato prima e dopo), retry del salvataggio atomico e stessa
 chiave con contenuto diverso, due lavori oltre il disponibile rifiutati all'invio, privilegi e catalogo.
-**Nessuna prova su Supabase reale**; il client in modalità Supabase non usa ancora le RPC della 0018.
+**Nessuna prova su Supabase reale**; il client in modalità Supabase usa le RPC della 0018 dal pacchetto 7c.
+
+## Pacchetto 7c — lavori degli operai con Supabase (client, 12 dicembre 2026)
+
+Nessun SQL nuovo né modificato.
+
+| Tipo | Comando | Cosa prova |
+|---|---|---|
+| Vitest | `npm test` (`tests/lavori-supabase.test.ts`) | payload di `register_work_entry`, `update_work_entry`, `review_work_entry` (foto sempre vuote, chiave UUID) e di `save_daily_report_with_work` (lavori ordinati e senza doppioni); ripiego su `save_daily_report` solo con PGRST202 / 42883 della funzione, mai con rete, `EC_*` o permessi; risposta persa e reinvio dalla coda con chiave e payload identici, un solo salvataggio; vecchie voci `save_daily_report` ancora inviate; `EC_CHIAVE` riconosciuto e «Nuova chiave e rileggi»; mapper eventi → storico; campi cambiati per il titolare. Server finto (`tests/helpers/outbox-fakes.ts`) che imita `report_save_requests` |
+| PGlite | `npm run db:verify` | invariato (SQL non toccato): le RPC della 0018 come nel 7b |
+| PostgreSQL 16 reale | — | non rieseguito: SQL invariato rispetto al 7b |
+| Demo Chromium 375 px | Playwright | operaio registra, capocantiere conferma, lavoro importato nel rapportino, salvato e inviato; storico per il titolare; nessuno sbordo |
+
+**Nessuna prova su Supabase reale:** grant e RLS via PostgREST per i tre ruoli, codice reale di funzione mancante
+(ripiego dal vivo), coda offline su telefono, avanzamento aggiornato dal server. Procedura in
+`docs/collaudo-supabase.md`, sezione 13b.
 
 ## Pacchetto Impostazioni › Magazzino (migrazione 0019, 11 dicembre 2026)
 

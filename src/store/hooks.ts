@@ -48,6 +48,8 @@ interface RunOptions<T> {
   silent?: boolean;
   /** Chiave di idempotenza per i comandi in coda senza chiave nell'input (rapportino). */
   operationKey?: string;
+  /** Testo da mostrare se il server risponde «già registrato» (predefinito: quello dei movimenti). */
+  duplicate?: string;
 }
 
 function feedback<T>(res: ActionResult<T>, opts: RunOptions<T>) {
@@ -57,7 +59,7 @@ function feedback<T>(res: ActionResult<T>, opts: RunOptions<T>) {
     // Mai «Registrato» per un'operazione non confermata dal server.
     toast.warning(res.message ?? QUEUED_MESSAGE);
   } else if (res.duplicate) {
-    toast.info("Operazione già registrata: nessun movimento duplicato.");
+    toast.info(opts.duplicate ?? "Operazione già registrata: nessun movimento duplicato.");
   } else if (opts.success && !opts.silent) {
     toast.success(typeof opts.success === "function" ? opts.success(res.value) : opts.success);
   }

@@ -131,7 +131,7 @@ describe("Payload delle scritture verso Supabase", () => {
   it("lista bianca: solo magazzino, ubicazioni e rapportino", () => {
     // 0017: + «Affida e consuma» (in coda) e «Regolarizza reso» (solo online).
     // 0019: + rinomina magazzino, rinomina/disattiva ubicazioni e categorie (solo online).
-    expect(REMOTE_COMMANDS.size).toBe(24);
+    expect(REMOTE_COMMANDS.size).toBe(28);
     for (const a of [createProduct, updateProduct, registerManualMovement, registerConsumption, saveReportDraft, submitReport] as Action<never, unknown>[]) {
       expect(remoteCommandFor(a)).not.toBeNull();
     }
@@ -183,7 +183,7 @@ describe("Comandi della coda offline", () => {
   it("in coda: consumo, movimento manuale, operazione, conta, salvataggio e invio del rapportino; il resto solo online", () => {
     const queued = [...REMOTE_COMMANDS.values()].filter((c) => c.queue).map((c) => c.name).sort();
     expect(queued).toEqual(["reports.save", "reports.submit", "stock.assign_consume", "stock.consumption", "stock.count", "stock.manual", "stock.operation"]);
-    expect(Object.keys(QUEUED_COMMANDS).sort()).toEqual(["assign_and_consume", "register_stock_count", "register_stock_movement", "register_stock_operation", "save_daily_report", "submit_daily_report"]);
+    expect(Object.keys(QUEUED_COMMANDS).sort()).toEqual(["assign_and_consume", "register_stock_count", "register_stock_movement", "register_stock_operation", "save_daily_report", "save_daily_report_with_work", "submit_daily_report"]);
   });
 
   it("consumo: register_stock_movement con la stessa chiave e l'ora di registrazione del telefono, senza costi né autore", () => {

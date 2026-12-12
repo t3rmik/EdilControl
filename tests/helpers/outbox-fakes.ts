@@ -31,10 +31,11 @@ export class FakeServer implements RemoteWriter {
   async rpc(name: string, args: Record<string, unknown>): Promise<unknown> {
     const mode = this.queue.shift() ?? this.mode;
     const p = (args.p_operation ?? args.p_movement ?? args.p ?? args) as Record<string, unknown>;
-    const key = String(p.operation_key ?? p.p_operation_key ?? p.id ?? "");
+    const key = String(args.p_operation_key ?? p.operation_key ?? p.p_operation_key ?? p.id ?? "");
     this.calls.push({ name, key });
     if (this.delayMs) await new Promise((r) => setTimeout(r, this.delayMs));
     if (mode === "offline") throw new RemoteWriteError("network");
+    if (this.missingFunctions.has(name)) throw new RemoteWriteError("server", { message: `Could not find the function public.${name}`, code: "PGRST202" }, 404);
     if (mode === "auth") throw new RemoteWriteError("server", { message: "JWT expired", code: "PGRST303" }, 401);
     if (mode === "unknown") throw new RemoteWriteError("server", { message: "Could not find the function", code: "PGRST202" }, 404);
     const result = this.apply(name, args);
@@ -61,6 +62,22 @@ export class FakeServer implements RemoteWriter {
       this.movements.set(key, { id, ...p });
       return name === "register_stock_operation" ? { id, number: "OP-1", duplicate: false } : id;
     }
+    if (name === "save_daily_report_with_work") {
+      // Come la 0018: report_save_requests (chiave → hash e risultato), una sola transazione.
+      const key = `rsave:${args.p_operation_key}`;
+      const hash = JSON.stringify({ report: args.p, work: [...(args.p_work_entry_ids as string[])].sort() });
+      const prev = this.reportSaves.get(key);
+      if (prev) {
+        if (prev.hash !== hash) throw new RemoteWriteError("server", { message: "EC_CHIAVE: operazione già registrata con dati diversi", code: "P0001" }, 400);
+        return { ...(prev.result as object), duplicate: true };
+      }
+      const saved = this.apply("save_daily_report", { p: args.p }) as Record<string, unknown>;
+      for (const id of args.p_work_entry_ids as string[]) this.links.set(id, String((args.p as Record<string, unknown>).id));
+      const result = { ...saved, linked: args.p_work_entry_ids, duplicate: false };
+      this.reportSaves.set(key, { hash, result });
+      this.reportSaveCount += 1;
+      return result;
+    }
     if (name === "save_daily_report") {
       const p = args.p as Record<string, unknown>;
       const created = !this.reports.has(String(p.id));
@@ -78,6 +95,12 @@ export class FakeServer implements RemoteWriter {
     }
     throw new Error(`RPC non prevista: ${name}`);
   }
+
+  /** Funzioni «non ancora sul server» (PostgREST risponde PGRST202). */
+  missingFunctions = new Set<string>();
+  reportSaves = new Map<string, { hash: string; result: unknown }>();
+  reportSaveCount = 0;
+  links = new Map<string, string>();
 
   async insert(): Promise<void> {}
   async update(): Promise<void> {}

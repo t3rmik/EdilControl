@@ -282,6 +282,9 @@ export interface WorkEntryReview {
   key?: string;
   /** 0018: contenuto dell'evento, per riconoscere un reinvio identico. */
   hash?: string;
+  /** 0018: campi cambiati (prima/dopo) dagli eventi del server; per lo storico del titolare. */
+  before?: Record<string, unknown> | null;
+  after?: Record<string, unknown> | null;
 }
 
 export interface WorkEntryMaterial {

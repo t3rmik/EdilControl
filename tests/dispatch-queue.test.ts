@@ -137,7 +137,7 @@ describe("dispatchRemote con la coda offline", () => {
     server.calls.length = 0;
     server.mode = "online";
     await outbox().retryNow();
-    expect(server.calls.map((c) => c.name)).toEqual(["save_daily_report", "submit_daily_report_once"]);
+    expect(server.calls.map((c) => c.name)).toEqual(["save_daily_report_with_work", "submit_daily_report_once"]);
     expect(store.getOutboxState().entries).toHaveLength(0);
   });
 });

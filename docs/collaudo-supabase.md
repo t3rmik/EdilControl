@@ -890,8 +890,9 @@ select operation_key, type, quantity, from_warehouse_id, to_warehouse_id, employ
 
 ### 13b. Migrazione 0018: lavori degli operai
 
-Applica la 0018 **dopo** la 0017 dal SQL Editor. L'app pubblicata non la usa ancora in modalità Supabase
-(sezione Lavori «Disponibile a breve»): le prove sono in SQL Editor e nella demo.
+Applica la 0018 **dopo** la 0017 dal SQL Editor. Dal pacchetto 7c l'app la usa in modalità Supabase: registrazione,
+correzione e verifica dei lavori (solo online) e salvataggio del rapportino con `save_daily_report_with_work`
+(in coda offline). Le foto dei lavori restano fuori; lo stato «In verifica» dell'operaio esiste solo in demo.
 
 ```sql
 select proname, prosecdef, proconfig from pg_proc
@@ -915,6 +916,55 @@ Prova (utenti di prova, dati inventati): Giuseppe registra un lavoro da FUR-01 (
 select seq, action, event_key from work_entry_events where work_entry_id = '<id>' order by seq;
 select operation_key, report_id from report_save_requests order by created_at desc limit 3;
 ```
+
+#### Prova dall'app con i tre ruoli (pacchetto 7c)
+
+Utenti di prova della sezione 3, dati inventati, telefono a 375 px o Chromium in modalità mobile.
+
+1. **Operaio** (Giuseppe), online: Home › «Registra lavoro», attività del cantiere di prova, 3 ore, avanzamento
+   +10%, un materiale dal magazzino affidato. Il passo foto mostra la nota «arriveranno con l'archivio».
+   Invia: messaggio «Lavoro inviato al capocantiere». In «I miei lavori» compare con il numero dato dal server.
+2. **Rete caduta durante l'invio** (operaio): ripeti il punto 1. In DevTools › Network metti **Offline** subito
+   dopo il tocco su «Invia» (oppure attiva la modalità aereo sul telefono). Dovresti vedere un errore di rete e il
+   modulo ancora aperto con i dati. Torna online e premi di nuovo «Invia» **senza cambiare nulla**: atteso
+   «Già inviato: nulla è stato registrato due volte» oppure «Lavoro inviato», mai due lavori.
+3. **Stessa chiave, dati diversi** (operaio): ripeti il punto 2. Prima di reinviare, cambia le ore. Atteso il
+   riquadro «Questo invio è già partito con dati diversi» e il pulsante «Nuova chiave e rileggi dal server».
+   Premilo: «I miei lavori» mostra la prima versione. Se ne manca, invia di nuovo (chiave nuova).
+4. **Senza rete** (operaio): offline prima di «Invia». Atteso «Serve la connessione…», i dati restano nel modulo.
+5. **Capocantiere** (Luca): «Lavori degli operai» vede i lavori dei **suoi** cantieri e nessun altro. Apre il
+   lavoro, «Conferma». Su un secondo lavoro «Chiedi correzione» con un motivo; l'operaio lo corregge e lo reinvia.
+6. **Capocantiere, rapportino**: nuovo rapportino dello stesso cantiere e giorno, «Importa lavori confermati»,
+   «Salva». Atteso «Rapportino salvato», senza l'avviso «i lavori non sono stati collegati».
+7. **Reinvio senza doppioni** (capocantiere): ripeti il punto 6 con un altro rapportino, offline prima di
+   «Salva». Atteso: salvataggio «in coda», 1 operazione in attesa. Ricarica la pagina (la coda resta), torna
+   online e premi «Riprova ora»: la coda si svuota e il rapportino compare una volta sola.
+8. **Titolare**: apre i lavori dei punti 1–5. Nella sezione «Storico della verifica» vede ogni evento
+   (n°, chi, quando) con i campi cambiati prima → dopo e il collegamento al rapportino. Capocantiere e operaio
+   non vedono quella sezione (è una scelta d'interfaccia: la RLS lascia loro leggere gli eventi dei lavori visibili).
+9. **Operaio**: «I miei lavori» mostra solo i suoi (la RLS, non un filtro del client). Verifica con l'API,
+   come nella sezione 7, che con il suo token `GET /rest/v1/work_entries?select=id,author_id` restituisca solo
+   righe con `author_id` uguale al suo profilo.
+
+Controllo delle righe (SQL Editor, come `postgres`; `report_save_requests` non è leggibile dall'API):
+
+```sql
+-- un lavoro per invio, collegato a un solo rapportino
+select number, status, author_id, report_id, event_seq, operation_key from work_entries
+ where date = current_date order by number;
+-- nessuna chiave usata due volte (atteso: nessuna riga)
+select operation_key, count(*) from work_entries group by 1 having count(*) > 1;
+-- eventi senza buchi né doppioni per lavoro (atteso: nessuna riga)
+select work_entry_id, count(*), max(seq) from work_entry_events group by 1 having count(*) <> max(seq);
+-- una richiesta di salvataggio per chiave e il rapportino giusto
+select operation_key, report_id, created_at from report_save_requests order by created_at desc limit 5;
+-- nessun rapportino doppio per lo stesso cantiere e giorno creato dalla prova
+select site_id, date, count(*) from daily_reports where date = current_date group by 1, 2 order by 3 desc;
+```
+
+**Ripiego (solo se la 0018 manca):** in un progetto senza `save_daily_report_with_work` il rapportino si salva
+lo stesso con `save_daily_report` e compare l'avviso «Rapportino salvato, ma i lavori non sono stati collegati»;
+i lavori restano confermati e non collegati. Non è stato provato contro un PostgREST reale.
 
 **Rollback:** `docs/rollback/0018_lavori_operai.sql` (si rifiuta se una delle tre tabelle ha righe; la 0017 resta).
 

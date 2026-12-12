@@ -22,23 +22,37 @@ import { userName } from "@/lib/domain/core";
 import { useActions, useCurrentUser, useDb, usePermission, useVisibleSiteIds } from "@/store/hooks";
 import { formatDate, formatDateTime, formatQty } from "@/lib/utils/format";
 import { cn } from "@/lib/utils";
+import { useOperationKey } from "@/hooks/use-operation-key";
+import { appStore } from "@/store/app-store";
+import { KEY_CONFLICT_TITLE, isKeyConflict } from "@/lib/domain/key-conflict";
+import { workChanges, type WorkChange } from "@/lib/domain/work-history";
 import type { PhotoRecord, WorkEntry } from "@/types/domain";
 
 function CorrectionDialog({ entry }: { entry: WorkEntry }) {
   const db = useDb();
-  const { run } = useActions();
+  const { runAsync, pending } = useActions();
+  // Una chiave per richiesta: resta uguale ai nuovi tentativi (rete caduta), si rinnova dopo l'invio riuscito.
+  const [key, renewKey] = useOperationKey();
   const [open, setOpen] = useState(false);
   const [reason, setReason] = useState("");
   const [error, setError] = useState<string | undefined>();
 
-  const save = () => {
+  const save = async () => {
+    if (pending) return;
     if (reason.trim().length < 5) {
       setError("Spiega cosa va corretto (almeno 5 caratteri).");
       return;
     }
-    const res = run(requestWorkEntryCorrection, { id: entry.id, reason }, { success: "Correzione richiesta all'operaio" });
-    if (res.ok) setOpen(false);
-    else setError(res.error);
+    const res = await runAsync(requestWorkEntryCorrection, { id: entry.id, reason, operationKey: key }, { success: "Correzione richiesta all'operaio", duplicate: "Già inviato: nulla è stato registrato due volte." });
+    if (res.ok) {
+      renewKey();
+      setOpen(false);
+    } else if (isKeyConflict(res.error)) {
+      // Stessa chiave, motivo diverso: la richiesta precedente può essere già arrivata. Nuova chiave e rilettura.
+      renewKey();
+      void appStore.refresh("completo");
+      setError(`${KEY_CONFLICT_TITLE}. Ho riletto il lavoro dal server: controlla lo stato prima di inviare di nuovo.`);
+    } else setError(res.error);
   };
 
   return (
@@ -71,7 +85,7 @@ function CorrectionDialog({ entry }: { entry: WorkEntry }) {
           <Button variant="outline" onClick={() => setOpen(false)}>
             Annulla
           </Button>
-          <Button onClick={save}>Invia richiesta</Button>
+          <Button onClick={() => void save()} disabled={pending}>{pending ? "Invio…" : "Invia richiesta"}</Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>
@@ -87,12 +101,14 @@ export function WorkEntryDetail({ id }: { id: string }) {
   const user = useCurrentUser();
   const can = usePermission();
   const siteIds = useVisibleSiteIds();
-  const { run } = useActions();
+  const { run, runAsync } = useActions();
+  const [confirmKey, renewConfirmKey] = useOperationKey();
   const entry = useMemo(() => visibleWorkEntries(db, user, siteIds).find((w) => w.id === id) ?? null, [db, user, siteIds, id]);
   const reviewer = Boolean(entry) && user.role !== "operaio" && can("reports.create");
 
   // Prima apertura da parte di chi verifica: l'operaio vede "In verifica"
-  const needsView = reviewer && entry?.status === "da_verificare" && !entry.viewedAt;
+  // «Vista» non esiste sul database: solo in demo.
+  const needsView = !appStore.isRemote && reviewer && entry?.status === "da_verificare" && !entry.viewedAt;
   useEffect(() => {
     if (needsView) run(markWorkEntryViewed, { id }, { silent: true });
   }, [needsView, id, run]);
@@ -114,7 +130,13 @@ export function WorkEntryDetail({ id }: { id: string }) {
     return { m, p, available, short: available !== null && available < m.quantity };
   });
 
-  const confirm = () => run(confirmWorkEntry, { id: entry.id }, { success: "Lavoro confermato: ora puoi usarlo nel rapportino" }).ok;
+  const confirm = async () => {
+    const res = await runAsync(confirmWorkEntry, { id: entry.id, operationKey: confirmKey }, { success: "Lavoro confermato: ora puoi usarlo nel rapportino", duplicate: "Già inviato: nulla è stato registrato due volte." });
+    if (res.ok || isKeyConflict(res.error)) renewConfirmKey();
+    if (!res.ok && isKeyConflict(res.error)) void appStore.refresh("completo");
+    return res.ok;
+  };
+  const isOwner = can("settings.manage");
   // Azione della fase di verifica: su smartphone in una barra fissa in basso, da desktop nella testata.
   const phase = !reviewer ? null : entry.status === "da_verificare" ? "conferma" : entry.status === "verificato" && !report ? "rapportino" : null;
 
@@ -322,6 +344,15 @@ export function WorkEntryDetail({ id }: { id: string }) {
                       {userName(db, r.userId)} · <time dateTime={r.at}>{formatDateTime(r.at)}</time>
                     </p>
                     {r.note && r.action !== "usata_nel_rapportino" && r.action !== "scollegata_dal_rapportino" && <p className="mt-0.5 text-sm">{r.note}</p>}
+                    {/* Titolare: numero dell'evento e campi cambiati (eventi immutabili del server). */}
+                    {isOwner && (
+                      <HistoryDetail
+                        seq={r.seq}
+                        changes={workChanges(r.before, r.after, (field, rid) =>
+                          field === "warehouse_id" ? (db.warehouses.find((w) => w.id === rid)?.name ?? "Magazzino") : (db.dailyReports.find((x) => x.id === rid)?.number ?? "Rapportino"),
+                        )}
+                      />
+                    )}
                   </li>
                 ))}
               </ol>
@@ -330,5 +361,23 @@ export function WorkEntryDetail({ id }: { id: string }) {
         </div>
       </div>
     </>
+  );
+}
+
+function HistoryDetail({ seq, changes }: { seq?: number; changes: WorkChange[] }) {
+  if (seq === undefined && changes.length === 0) return null;
+  return (
+    <div className="mt-1 text-xs text-muted-foreground">
+      {seq !== undefined && <p>Evento n. {seq}</p>}
+      {changes.length > 0 && (
+        <ul className="mt-0.5 space-y-0.5">
+          {changes.map((c) => (
+            <li key={c.field} className="break-words">
+              {c.label}: <span className="line-through">{c.before}</span> → <span className="font-medium text-foreground">{c.after}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
   );
 }

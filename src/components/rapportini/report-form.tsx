@@ -41,6 +41,7 @@ import { formatDate, formatQty } from "@/lib/utils/format";
 import { uuid } from "@/lib/utils/id";
 import { useOperationKey } from "@/hooks/use-operation-key";
 import { cn } from "@/lib/utils";
+import { KEY_CONFLICT_TITLE, isKeyConflict } from "@/lib/domain/key-conflict";
 import { toast } from "sonner";
 import type { DailyReport, Weather, WorkEntry } from "@/types/domain";
 import { availabilityOf, reportWorkerOptions } from "@/lib/domain/people";
@@ -318,8 +319,20 @@ export function ReportForm({
       },
       { silent: true, operationKey: saveKey },
     );
-    if (!res.ok) return null;
+    if (!res.ok) {
+      if (isKeyConflict(res.error)) {
+        // Stessa chiave con dati diversi: il salvataggio precedente può essere già arrivato. Nuova chiave e rilettura.
+        renewSaveKey();
+        void appStore.refresh("completo");
+        toast.error(`${KEY_CONFLICT_TITLE}: ho riletto il rapportino dal server. Controlla i dati e salva di nuovo.`);
+      }
+      return null;
+    }
     renewSaveKey();
+    if ((res.value as { workNotLinked?: boolean }).workNotLinked) {
+      // Ripiego su save_daily_report: rapportino salvato, lavori NON collegati (restano confermati e ricollegabili).
+      toast.warning("Rapportino salvato, ma i lavori non sono stati collegati: il server non ha ancora la funzione dei lavori. Avvisa il titolare.", { duration: 20000 });
+    }
     if (res.queued) {
       // Non è sul server: la pagina del rapportino non esiste ancora. Le modifiche successive restano sulla stessa bozza.
       if (!reportId) setReportId(res.value.id);

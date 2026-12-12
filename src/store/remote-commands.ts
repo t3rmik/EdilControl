@@ -9,6 +9,9 @@
  *   dalla scheda articolo del titolare (`products.unit_cost`, il costo anagrafico);
  * - gli id nuovi (articolo, rapportino, righe) sono generati dal client: un reinvio non crea doppioni.
  *
+ * Pacchetto 7c: lavori degli operai (register/update/review_work_entry, solo online) e rapportino con
+ * `save_daily_report_with_work` (in coda, ripiego su `save_daily_report` se la funzione manca).
+ *
  * Tutto ciò che non è qui resta «Disponibile a breve» in modalità Supabase: nessun salvataggio locale silenzioso.
  */
 import type { DemoDatabase, DemoUser, ID } from "@/types/domain";
@@ -37,6 +40,7 @@ import { assignAndConsume, type AssignConsumeResult } from "@/features/inventory
 import { regularizeReportReturn } from "@/features/reports/service";
 import type { AssignConsumeInput } from "@/lib/validation/schemas";
 import { saveReportDraft, submitReport } from "@/features/reports/service";
+import { confirmWorkEntry, registerWork, requestWorkEntryCorrection, updateWorkEntry } from "@/features/worker/service";
 import { MOVEMENT_TYPE, STOCK_OPERATION_KIND } from "@/config/labels";
 import { formatDate, formatQty } from "@/lib/utils/format";
 import { QUEUED_COMMANDS, type QueuedCommandName, type QueuedSendResult } from "@/store/outbox/commands";
@@ -246,7 +250,8 @@ const positiveLines = (lines: { itemId: ID; quantity: number }[]) =>
 // Comandi
 // ---------------------------------------------------------------------------
 
-const REPORT_TABLES = ["daily_reports", "daily_report_incidents", "daily_report_workers", "daily_report_works", "daily_report_materials"] as const;
+const REPORT_TABLES = ["daily_reports", "daily_report_incidents", "daily_report_workers", "daily_report_works", "daily_report_materials", "work_entries", "work_entry_events"] as const;
+const WORK_TABLES = ["work_entries", "work_entry_events", "activities"] as const;
 const ORDER_TABLES = ["purchase_orders", "purchase_order_items", "purchase_order_deliveries", "purchase_order_delivery_lines", "procurement_events"] as const;
 const REQUEST_TABLES = ["material_requests", "material_request_items", "material_request_deliveries", "material_request_delivery_lines", "procurement_events"] as const;
 
@@ -578,18 +583,102 @@ const reportLabel = (db: DemoDatabase, id: ID) => {
   return r ? `${siteName(db, r.siteId)} del ${formatDate(r.date)}` : "";
 };
 
-const reportSave = queued<SaveInput, { id: ID; removedPhotoIds: ID[] }>("reports.save", REPORT_TABLES, {
+/**
+ * Payload di `save_daily_report_with_work` (0018): il rapportino, gli id dei lavori da collegare (ordinati, senza
+ * doppioni) e la chiave del salvataggio. Si costruisce UNA volta, all'accodamento: il reinvio dalla coda manda gli
+ * stessi byte con la stessa chiave, così il server risponde «duplicato» invece di salvare due volte.
+ */
+export function reportSavePayload(db: DemoDatabase, id: ID, operationKey: string): Record<string, unknown> {
+  const r = db.dailyReports.find((x) => x.id === id);
+  const ids = [...new Set(r?.workEntryIds ?? [])].sort();
+  return { p: dailyReportPayload(db, id), work_entry_ids: ids, operation_key: operationKey };
+}
+
+export type ReportSaveResult = { id: ID; removedPhotoIds: ID[]; workNotLinked?: boolean };
+
+const reportSave = queued<SaveInput, ReportSaveResult>("reports.save", REPORT_TABLES, {
   key: () => undefined,
-  build: ({ local }) => ({
-    command: "save_daily_report",
-    payload: dailyReportPayload(local.db, local.value.id),
+  build: ({ local, operationKey }) => ({
+    command: "save_daily_report_with_work",
+    payload: reportSavePayload(local.db, local.value.id, operationKey),
     summary: `Rapportino ${reportLabel(local.db, local.value.id)} · bozza`,
     area: "rapportini",
     group: local.value.id,
   }),
   // Le foto non passano da qui (archivio non ancora disponibile con il database): nulla da rimuovere.
-  value: ({ local }) => ({ id: local.value.id, removedPhotoIds: [] }),
+  value: ({ local }, res) => {
+    const data = (res?.data ?? null) as { fallback?: boolean } | null;
+    const wanted = local.db.dailyReports.find((r) => r.id === local.value.id)?.workEntryIds?.length ?? 0;
+    // Ripiego: rapportino salvato, lavori non collegati. Lo si dichiara solo se c'erano lavori da collegare.
+    return { id: local.value.id, removedPhotoIds: [], ...(data?.fallback && wanted > 0 ? { workNotLinked: true } : {}) };
+  },
 });
+
+// ---------------------------------------------------------------------------
+// Lavori degli operai (0018): solo online, con la chiave del modulo (stessa chiave = nessun doppione)
+// ---------------------------------------------------------------------------
+
+type WorkContent = { hours: number; progress: number; description: string; notes?: string; warehouseId: ID | null; materials: { productId: ID; quantity: number }[] };
+
+/** Contenuto di un lavoro per `register_work_entry` / `update_work_entry`. Le foto restano fuori (archivio non collegato). */
+export function workContentPayload(v: WorkContent): Record<string, unknown> {
+  const materials = v.materials.filter((m) => m.productId).map((m) => ({ product_id: m.productId, quantity: m.quantity }));
+  return {
+    hours: v.hours,
+    progress: v.progress,
+    description: v.description.trim(),
+    notes: (v.notes ?? "").trim(),
+    warehouse_id: materials.length ? orNull(v.warehouseId) : null,
+    materials,
+    photo_ids: [],
+  };
+}
+
+const workRegister: CommandFor<typeof registerWork> = {
+  name: "work.register",
+  reload: WORK_TABLES,
+  async send(w, { input }) {
+    const res = (await w.rpc("register_work_entry", { p: { ...workContentPayload(input), activity_id: input.activityId, operation_key: input.operationKey } })) as
+      | { id: string; number: string; duplicate: boolean }
+      | null;
+    return { value: { id: res?.id ?? "", number: res?.number ?? "", duplicate: Boolean(res?.duplicate), photos: 0 }, duplicate: Boolean(res?.duplicate) };
+  },
+};
+
+const workUpdate: CommandFor<typeof updateWorkEntry> = {
+  name: "work.update",
+  reload: WORK_TABLES,
+  async send(w, { input }) {
+    if (!input.operationKey) throw new Error("Chiave della correzione mancante");
+    const res = (await w.rpc("update_work_entry", { p: { ...workContentPayload(input), id: input.id, operation_key: input.operationKey } })) as { duplicate?: boolean } | null;
+    return { value: { removedPhotoIds: [] }, duplicate: Boolean(res?.duplicate) };
+  },
+};
+
+/** Payload di `review_work_entry`: conferma o richiesta di correzione. */
+export function reviewPayload(id: ID, action: "conferma" | "correzione", note: string, operationKey: string): Record<string, unknown> {
+  return { id, action, note: note.trim(), operation_key: operationKey };
+}
+
+const workConfirm: CommandFor<typeof confirmWorkEntry> = {
+  name: "work.confirm",
+  reload: WORK_TABLES,
+  async send(w, { input }) {
+    if (!input.operationKey) throw new Error("Chiave della conferma mancante");
+    const res = (await w.rpc("review_work_entry", { p: reviewPayload(input.id, "conferma", input.note ?? "", input.operationKey) })) as { duplicate?: boolean } | null;
+    return { value: undefined, duplicate: Boolean(res?.duplicate) };
+  },
+};
+
+const workCorrection: CommandFor<typeof requestWorkEntryCorrection> = {
+  name: "work.correction",
+  reload: WORK_TABLES,
+  async send(w, { input }) {
+    if (!input.operationKey) throw new Error("Chiave della richiesta mancante");
+    const res = (await w.rpc("review_work_entry", { p: reviewPayload(input.id, "correzione", input.reason, input.operationKey) })) as { duplicate?: boolean } | null;
+    return { value: undefined, duplicate: Boolean(res?.duplicate) };
+  },
+};
 
 const reportSubmit = queued<SubmitInput, { movements: number; corrections: number }>("reports.submit", REPORT_TABLES, {
   key: () => undefined,
@@ -683,6 +772,10 @@ export const REMOTE_COMMANDS: ReadonlyMap<AnyAction, AnyCommand> = new Map<AnyAc
   [receiveOrder, orderReceive],
   [deliverRequest, requestDeliver],
   [saveReportDraft, reportSave],
+  [registerWork, workRegister],
+  [updateWorkEntry, workUpdate],
+  [confirmWorkEntry, workConfirm],
+  [requestWorkEntryCorrection, workCorrection],
   [submitReport, reportSubmit],
   [assignAndConsume, assignConsume],
   [regularizeReportReturn, returnRegularize],

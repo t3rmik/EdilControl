@@ -3644,6 +3644,10 @@ export type Database = {
         Args: { p_operation: Json };
         Returns: Json;
       };
+      register_work_entry: {
+        Args: { p: Json };
+        Returns: Json;
+      };
       regularize_report_return: {
         Args: { p: Json };
         Returns: Json;
@@ -3672,8 +3676,16 @@ export type Database = {
         Args: { p_report: string; p_decision: string; p_reason?: string };
         Returns: undefined;
       };
+      review_work_entry: {
+        Args: { p: Json };
+        Returns: Json;
+      };
       save_daily_report: {
         Args: { p: Json };
+        Returns: Json;
+      };
+      save_daily_report_with_work: {
+        Args: { p: Json; p_work_entry_ids: string[]; p_operation_key: string };
         Returns: Json;
       };
       set_location_active: {
@@ -3715,6 +3727,10 @@ export type Database = {
       update_site_status: {
         Args: { p_site: string; p_status: string; p_progress: number };
         Returns: undefined;
+      };
+      update_work_entry: {
+        Args: { p: Json };
+        Returns: Json;
       };
     };
     Enums: { [_ in never]: never };

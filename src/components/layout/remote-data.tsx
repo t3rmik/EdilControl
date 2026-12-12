@@ -14,7 +14,7 @@ import { toISODate } from "@/lib/utils/dates";
 
 /**
  * Striscia della modalità Supabase: i dati arrivano dal database; si registrano sul server solo magazzino e
- * rapportini (lista bianca in `src/store/remote-commands.ts`), il resto è «Disponibile a breve».
+ * rapportini (lista bianca in `src/store/remote-commands.ts`), lavori degli operai, il resto è «Disponibile a breve».
  * Mostra l'ora dell'ultimo aggiornamento riuscito (e l'eventuale errore dell'ultimo tentativo).
  */
 export function ReadOnlyBanner({ className }: { className: string }) {

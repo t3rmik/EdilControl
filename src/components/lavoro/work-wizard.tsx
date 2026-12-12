@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
-import { ArrowLeft, ArrowRight, Check, CheckCircle2, Info, Minus, Plus, Send, Trash2 } from "lucide-react";
+import { ArrowLeft, ArrowRight, Check, CheckCircle2, Info, Minus, Plus, RefreshCw, Send, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
@@ -21,6 +21,9 @@ import { fitsUnitPrecision, precisionHint, quantityInputProps, unitDecimals } fr
 import { blobRepository } from "@/repositories/local/indexeddb-blob-repository";
 import { useActions, useCurrentUser, useDb, usePermission, useVisibleSiteIds } from "@/store/hooks";
 import { useOperationKey } from "@/hooks/use-operation-key";
+import { useOnline } from "@/hooks/use-online";
+import { appStore } from "@/store/app-store";
+import { KEY_CONFLICT_HELP, KEY_CONFLICT_TITLE, isKeyConflict, recoverFromKeyConflict } from "@/lib/domain/key-conflict";
 import { ACTIVITY_STATUS, UNIT } from "@/config/labels";
 import { formatDate, formatQty } from "@/lib/utils/format";
 import { uuid } from "@/lib/utils/id";
@@ -60,8 +63,15 @@ export function WorkWizard() {
   const siteIds = useVisibleSiteIds();
   const router = useRouter();
   const params = useSearchParams();
-  const { run } = useActions();
+  const { runAsync, pending: sending } = useActions();
   const [opKey, renewKey] = useOperationKey();
+  // Chiave della correzione: una per modulo aperto, rinnovata solo dopo un esito positivo o un conflitto.
+  const [editKey, renewEditKey] = useOperationKey();
+  // Con il database le foto non si caricano ancora (archivio non collegato): il passo foto resta informativo.
+  const remote = appStore.isRemote;
+  const online = useOnline();
+  const [conflict, setConflict] = useState(false);
+  const [reloading, setReloading] = useState(false);
 
   const mine = useMemo(
     () =>
@@ -190,7 +200,7 @@ export function WorkWizard() {
     else setStep((s) => s - 1);
   };
 
-  const send = () => {
+  const send = async () => {
     for (let s = 0; s < STEPS.length - 1; s++) {
       const e = validate(s);
       if (e) {
@@ -202,26 +212,37 @@ export function WorkWizard() {
     if (!activity) return;
     const h = toNumber(hours);
     const materials = usedMaterials ? filledLines.map((l) => ({ productId: l.productId, quantity: toNumber(l.quantity) })) : [];
-    const content = { progress, hours: h, description, notes, materials, warehouseId: materials.length ? warehouseId : null, photos };
+    const content = { progress, hours: h, description, notes, materials, warehouseId: materials.length ? warehouseId : null, photos: remote ? [] : photos };
+    if (sending) return;
+    if (remote && !online) {
+      setError("Serve la connessione: il lavoro non è stato inviato. I dati restano qui, riprova quando torna la rete.");
+      return;
+    }
+    setConflict(false);
     if (editing) {
-      const res = run(updateWorkEntry, { id: editing.id, ...content }, { success: "Correzione inviata al capocantiere" });
+      const res = await runAsync(updateWorkEntry, { id: editing.id, ...content, operationKey: editKey }, { success: "Correzione inviata al capocantiere", duplicate: "Già inviato: nulla è stato registrato due volte." });
       if (!res.ok) {
+        setConflict(isKeyConflict(res.error));
         setError(res.error);
         return;
       }
       pending.current.sent = true;
+      renewEditKey();
       for (const pid of res.value.removedPhotoIds) void blobRepository.delete(pid).catch(() => undefined);
-      setDone({ number: editing.number, title: activity.title, progress, hours: h, materials: materials.length, photos: photos.length, corrected: true });
+      setDone({ number: editing.number, title: activity.title, progress, hours: h, materials: materials.length, photos: content.photos.length, corrected: true });
       return;
     }
-    const res = run(registerWork, { activityId: activity.id, ...content, operationKey: opKey }, { success: "Lavoro inviato al capocantiere" });
+    // La stessa chiave a ogni nuovo tentativo dello stesso modulo: se il primo invio era arrivato, il server
+    // risponde «già inviato» senza registrare un secondo lavoro.
+    const res = await runAsync(registerWork, { activityId: activity.id, ...content, operationKey: opKey }, { success: "Lavoro inviato al capocantiere", duplicate: "Già inviato: nulla è stato registrato due volte." });
     if (!res.ok) {
+      setConflict(isKeyConflict(res.error));
       setError(res.error);
       return;
     }
     pending.current.sent = true;
     renewKey();
-    setDone({ number: res.value.number, title: activity.title, progress, hours: h, materials: materials.length, photos: photos.length, corrected: false });
+    setDone({ number: res.value.number, title: activity.title, progress, hours: h, materials: materials.length, photos: content.photos.length, corrected: false });
   };
 
   const restart = () => {
@@ -570,7 +591,9 @@ export function WorkWizard() {
         {current.key === "foto" && (
           <div className="mt-4">
             <p className="mb-3 text-sm text-muted-foreground">Facoltative. Fotografa il lavoro fatto: aiuta il capocantiere a capire a che punto sei.</p>
-            {can("photos.upload") ? <PhotoPicker value={photos} onChange={setPhotos} max={12} /> : <p className="text-sm">Il tuo profilo non può caricare foto.</p>}
+            {remote ? (
+              <p className="text-sm">Con il database aziendale le foto del lavoro arriveranno con l&apos;archivio: per ora il lavoro si invia senza foto.</p>
+            ) : can("photos.upload") ? <PhotoPicker value={photos} onChange={setPhotos} max={12} /> : <p className="text-sm">Il tuo profilo non può caricare foto.</p>}
           </div>
         )}
 
@@ -589,7 +612,7 @@ export function WorkWizard() {
                   : "Nessuno",
                 step: 3,
               },
-              { label: "Foto", value: photos.length ? `${photos.length}` : "Nessuna", step: 4 },
+              { label: "Foto", value: !remote && photos.length ? `${photos.length}` : "Nessuna", step: 4 },
             ].map((row) => (
               <div key={row.label} className="flex items-start gap-3 px-3 py-2.5">
                 <dt className="w-28 shrink-0 text-xs font-medium text-muted-foreground-strong">{row.label}</dt>
@@ -609,10 +632,34 @@ export function WorkWizard() {
           </p>
         )}
 
-        {error && (
+        {error && !conflict && (
           <p id="errore-passo" role="alert" className="mt-4 rounded-md bg-danger-soft px-3 py-2 text-sm font-medium text-danger">
             {error}
           </p>
+        )}
+        {conflict && (
+          <div id="errore-passo" role="alert" className="mt-4 space-y-2 rounded-md bg-danger-soft px-3 py-2 text-sm text-danger">
+            <p className="font-semibold">{KEY_CONFLICT_TITLE}</p>
+            <p>{KEY_CONFLICT_HELP}</p>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={reloading}
+              onClick={async () => {
+                setReloading(true);
+                try {
+                  await recoverFromKeyConflict(editing ? renewEditKey : renewKey, () => appStore.refresh("completo"));
+                  setConflict(false);
+                  setError(null);
+                } finally {
+                  setReloading(false);
+                }
+              }}
+            >
+              <RefreshCw /> {reloading ? "Rilettura…" : "Nuova chiave e rileggi dal server"}
+            </Button>
+          </div>
         )}
 
       </section>
@@ -624,8 +671,8 @@ export function WorkWizard() {
             <ArrowLeft /> {step === 0 ? "Esci" : "Indietro"}
           </Button>
           {isLast ? (
-            <Button type="button" size="lg" onClick={send}>
-              <Send /> Invia il lavoro
+            <Button type="button" size="lg" onClick={() => void send()} disabled={sending}>
+              <Send /> {sending ? "Invio…" : "Invia il lavoro"}
             </Button>
           ) : (
             <Button type="button" size="lg" onClick={next}>

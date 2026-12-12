@@ -22,6 +22,8 @@ export const NETWORK_ERROR = "Connessione assente: nulla è stato registrato. Ri
 const POSTGRES_MESSAGES: Record<string, string> = {
   "42501": "Non hai i permessi per questa operazione.",
   "23505": "Esiste già un elemento con lo stesso codice: controlla e riprova.",
+  PGRST202: "Funzione non ancora disponibile sul server: avvisa il titolare.",
+  "42883": "Funzione non ancora disponibile sul server: avvisa il titolare.",
   "23514": "Dati non validi: controlla quantità e campi obbligatori.",
 };
 

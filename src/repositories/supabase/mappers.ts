@@ -37,6 +37,9 @@ import type {
   StockCount,
   StockLevel,
   StockMovement,
+  WorkEntry,
+  WorkEntryReview,
+  WorkEntryReviewAction,
 } from "@/types/domain";
 import { SCHEMA_VERSION } from "@/lib/seed/demo-seed";
 
@@ -93,6 +96,8 @@ export const READ_TABLES = [
   "daily_report_workers",
   "daily_report_works",
   "daily_report_materials",
+  "work_entries",
+  "work_entry_events",
   "site_issues",
   "photos",
   "purchase_orders",
@@ -143,6 +148,10 @@ export const COLUMNS: Record<ReadTable, string> = {
   daily_report_workers: "report_id, employee_id, hours",
   daily_report_works: "id, report_id, position, description, activity_id, quantity, unit",
   daily_report_materials: "id, report_id, product_id, quantity, source, warehouse_id, movement_id, employee_id",
+  // 0018: solo le colonne concesse ad `authenticated` (né chiave né hash). Righe filtrate dalla RLS.
+  work_entries:
+    "id, number, site_id, activity_id, employee_id, author_id, date, description, hours, progress_before, progress_after, warehouse_id, materials, photo_ids, notes, status, correction_reason, reviewed_at, reviewed_by, report_id, event_seq, created_at, updated_at",
+  work_entry_events: "id, work_entry_id, seq, at, profile_id, action, note, before, after, report_id",
   site_issues:
     "id, site_id, title, description, severity, status, reported_by, report_id, created_at, resolved_at, resolved_by, resolution_note",
   photos: "id, site_id, report_id, issue_id, caption, file_name, size_bytes, width, height, uploaded_by, taken_at, created_at",
@@ -561,6 +570,12 @@ export function fromRows(rows: ReadRows, ctx: FromRowsContext): DemoDatabase {
   const reads = groupBy(rows.notification_reads, (r) => r.notification_id);
   // `purchase_orders.request_id` è la fonte; `material_requests.purchase_order_id` resta com'è nel database.
 
+  // Lavori collegati a ogni rapportino (work_entries.report_id, 0018).
+  const workByReport = new Map<string, string[]>();
+  for (const w of rows.work_entries ?? []) {
+    if (!w.report_id) continue;
+    workByReport.set(w.report_id, [...(workByReport.get(w.report_id) ?? []), w.id]);
+  }
   const reports: DailyReport[] = rows.daily_reports.map((r) => {
     const inc = incidents.get(r.id);
     return {
@@ -575,6 +590,7 @@ export function fromRows(rows: ReadRows, ctx: FromRowsContext): DemoDatabase {
       photoIds: (photosByReport.get(r.id) ?? []).map((p) => p.id),
       status: r.status as DailyReport["status"], rejectionReason: r.rejection_reason, submittedAt: r.submitted_at, reviewedAt: r.reviewed_at,
       reviewedBy: r.reviewed_by, createdAt: r.created_at, updatedAt: r.updated_at,
+      ...(workByReport.has(r.id) ? { workEntryIds: [...workByReport.get(r.id)!].sort() } : {}),
     };
   });
 
@@ -642,8 +658,7 @@ export function fromRows(rows: ReadRows, ctx: FromRowsContext): DemoDatabase {
       progress: Number(a.progress), plannedHours: Number(a.planned_hours), actualHours: Number(a.actual_hours), notes: a.notes, createdAt: a.created_at, updatedAt: a.updated_at,
     })),
     dailyReports: reports,
-    // Nessuna tabella per i lavori registrati dagli operai (arriverà con le scritture).
-    workEntries: [],
+    workEntries: workEntriesFromRows(rows.work_entries ?? [], rows.work_entry_events ?? []),
     photos,
     warehouses: rows.warehouses.map((w) => ({
       id: w.id, name: w.name, code: w.code, address: w.address, isMain: w.is_main, kind: w.kind as DemoDatabase["warehouses"][number]["kind"], active: w.active,
@@ -696,4 +711,51 @@ export function fromRows(rows: ReadRows, ctx: FromRowsContext): DemoDatabase {
     stockLevels: ctx.stockLevels,
     people: ctx.people ? ctx.people.map(personFromRow) : undefined,
   };
+}
+
+// ---------------------------------------------------------------------------
+// Lavori degli operai (0018)
+// ---------------------------------------------------------------------------
+
+/** Azioni degli eventi sul server (work_entry_events.action) → azioni del dominio. */
+export const WORK_EVENT_ACTION: Record<string, WorkEntryReviewAction> = {
+  inviato: "inviata",
+  corretto: "corretta",
+  confermato: "confermata",
+  correzione_richiesta: "correzione_richiesta",
+  collegato: "usata_nel_rapportino",
+  scollegato: "scollegata_dal_rapportino",
+};
+
+type WorkEntryRow = ReadRow<"work_entries">;
+type WorkEventRow = ReadRow<"work_entry_events">;
+
+/**
+ * Lavori letti dal database con il loro storico (eventi ordinati per `seq`). Chiave e hash non sono leggibili
+ * dal client: restano vuoti. «Vista» non esiste sul server. Un'azione sconosciuta si scarta (con avviso in
+ * console) senza bloccare la lettura.
+ */
+export function workEntriesFromRows(entries: WorkEntryRow[], events: WorkEventRow[]): WorkEntry[] {
+  const byEntry = new Map<string, WorkEventRow[]>();
+  for (const e of events) byEntry.set(e.work_entry_id, [...(byEntry.get(e.work_entry_id) ?? []), e]);
+  return entries.map((w) => {
+    const reviews: WorkEntryReview[] = [];
+    for (const e of (byEntry.get(w.id) ?? []).sort((a, b) => a.seq - b.seq)) {
+      const action = WORK_EVENT_ACTION[e.action];
+      if (!action) {
+        console.warn(`Evento di lavoro sconosciuto ignorato: ${e.action}`);
+        continue;
+      }
+      reviews.push({ at: e.at, userId: ref(e.profile_id), action, note: e.note ?? "", seq: e.seq, ...(e.before || e.after ? { before: e.before as Record<string, unknown> | null, after: e.after as Record<string, unknown> | null } : {}) });
+    }
+    const materials = Array.isArray(w.materials) ? (w.materials as { product_id?: string; quantity?: number | string }[]) : [];
+    return {
+      id: w.id, number: w.number, siteId: w.site_id, activityId: w.activity_id, employeeId: w.employee_id, authorId: ref(w.author_id), date: w.date,
+      description: w.description, hours: Number(w.hours), progressBefore: Number(w.progress_before), progressAfter: Number(w.progress_after),
+      materials: materials.map((m, i) => ({ id: `${w.id}:m${i}`, productId: String(m.product_id ?? ""), quantity: Number(m.quantity) })),
+      warehouseId: w.warehouse_id, photoIds: w.photo_ids ?? [], notes: w.notes, status: w.status as WorkEntry["status"],
+      correctionReason: w.correction_reason, viewedAt: null, viewedBy: null, reviewedAt: w.reviewed_at, reviewedBy: w.reviewed_by,
+      reportId: w.report_id, reviews, operationKey: "", eventSeq: w.event_seq, createdAt: w.created_at, updatedAt: w.updated_at,
+    };
+  });
 }

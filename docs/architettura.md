@@ -270,9 +270,16 @@ non li deve vedere.
   definitivo letto dal risultato), collegamenti e scollegamenti con eventi, riga della richiesta; qualsiasi errore
   annulla tutto. Un rapportino con lavori collegati non cambia cantiere e non si elimina (`guard_report_work_links`).
   La disponibilità dei materiali dichiarati si controlla solo all'invio del rapportino (`submit_daily_report`).
-  La 0017 resta autonoma: senza la 0018 il client continua a usare `save_daily_report`. **Da fare in un pacchetto
-  successivo:** collegamento del client Supabase a queste RPC (lettura di `work_entries`, comandi in coda, foto su
-  Storage); oggi in modalità Supabase la sezione Lavori mostra «Disponibile a breve» e la demo usa lo specchio TS.
+  **Client (pacchetto 7c).** Il mapper legge `work_entries` e `work_entry_events` (solo le colonne concesse; gli
+  eventi diventano le `reviews`, azioni tradotte con `WORK_EVENT_ACTION`). Registrazione, correzione e verifica
+  passano da `register_work_entry` / `update_work_entry` / `review_work_entry` (`remote-commands.ts`, solo online,
+  chiave UUID del modulo riusata a ogni nuovo tentativo). Il rapportino si salva con `save_daily_report_with_work`
+  (comando di coda omonimo, payload congelato all'accodamento: stessa chiave e stessi byte al reinvio). Se il
+  server risponde «funzione inesistente» (PGRST202, o 42883 col nome della funzione) il comando ripiega su
+  `save_daily_report` con lo stesso `p` e l'interfaccia avvisa che i lavori non sono collegati; nessun altro
+  errore attiva il ripiego. `EC_CHIAVE` (stessa chiave, dati diversi) mostra «Questo invio è già partito con dati
+  diversi» con «Nuova chiave e rileggi dal server». Restano fuori: foto dei lavori (Storage), lavori in coda
+  offline, stato «In verifica» (solo demo).
 - **Righe storiche del rapportino** (scaricate prima della 0017 con chiave non canonica, es. `:submit:`): restano
   bloccate come prima (quantità e rimozione → `EC_STATO`); l'invio le salta.
 - **Chiavi non dirottabili.** Il client invia solo un UUID; il server verifica il formato e aggiunge il prefisso.
