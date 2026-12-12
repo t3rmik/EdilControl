@@ -26,6 +26,7 @@ const storedSchema = z
     workEntries: collection,
     photos: collection,
     warehouses: z.array(z.object({ id: z.string(), kind: warehouseKind, active: z.boolean() }).loose()),
+    warehouseRenames: collection,
     locations: collection,
     productLocations: z.array(z.object({ productId: z.string(), warehouseId: z.string(), locationId: z.string() }).loose()),
     products: collection,
@@ -55,6 +56,7 @@ const arrayOr = (value: unknown): unknown[] => (Array.isArray(value) ? value : [
  *   senza responsabile, targa, cantiere o mezzo; nuove collezioni vuote (ubicazioni, ubicazioni degli articoli,
  *   operazioni). Movimenti e tutti gli altri dati restano INVARIATI: la giacenza non cambia.
  * v3 → v4: collezione delle categorie degli articoli; ogni articolo riceve categoria e sottocategoria vuote.
+ * v5 → v6: storico dei nomi dei magazzini (collezione vuota).
  */
 const MIGRATIONS: Record<number, (db: Record<string, unknown>) => Record<string, unknown>> = {
   1: (db) => ({ ...db, schemaVersion: 2, workEntries: Array.isArray(db.workEntries) ? db.workEntries : [] }),
@@ -99,6 +101,8 @@ const MIGRATIONS: Record<number, (db: Record<string, unknown>) => Record<string,
       return { ...o, countId: o.countId ?? null, adjustmentReason: o.adjustmentReason ?? null };
     }),
   }),
+  // v5 → v6: storico dei nomi dei magazzini (vuoto: i nomi attuali restano quelli di sempre).
+  5: (db) => ({ ...db, schemaVersion: 6, warehouseRenames: arrayOr(db.warehouseRenames) }),
 };
 
 /**

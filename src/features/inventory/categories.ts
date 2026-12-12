@@ -1,6 +1,6 @@
 import type { DemoDatabase, ID, Product, ProductCategoryNode } from "@/types/domain";
-import { productCategorySchema, type ProductCategoryInput } from "@/lib/validation/schemas";
-import { type Action, DomainError, addAudit, assertCan, guard, iso, ok } from "@/lib/domain/core";
+import { productCategorySchema, renameCategorySchema, type ProductCategoryInput, type RenameInput, type SetActiveInput } from "@/lib/validation/schemas";
+import { type Action, DomainError, addAudit, assertCan, findOrThrow, guard, iso, ok, replaceById } from "@/lib/domain/core";
 import { parseInput } from "@/lib/domain/parse";
 
 /**
@@ -82,4 +82,55 @@ export const createProductCategory: Action<ProductCategoryInput, ID> = (db, inpu
       summary: v.parentId ? `Creata la sottocategoria ${name}` : `Creata la categoria ${name}`,
     });
     return ok(next, node.id);
+  });
+
+/** Sottocategorie attive di una categoria: si disattivano con lei (la finestra di conferma le elenca). */
+export function activeSubcategories(db: Pick<DemoDatabase, "productCategories">, id: ID): ProductCategoryNode[] {
+  return db.productCategories.filter((c) => c.parentId === id && c.active).sort(byName);
+}
+
+/** 0019: rinomina una categoria o sottocategoria attiva; nome unico allo stesso livello. Gli articoli la seguono. */
+export const renameProductCategory: Action<RenameInput, { changed: boolean }> = (db, input, ctx) =>
+  guard(() => {
+    assertCan(ctx.user, "inventory.manage");
+    const v = parseInput(renameCategorySchema, input);
+    const node = findOrThrow(db.productCategories, v.id, "Categoria");
+    if (!node.active) throw new DomainError(`La categoria «${node.name}» è disattivata: riattivala prima di rinominarla.`);
+    const name = v.name.trim();
+    if (node.name === name) return ok(db, { changed: false as boolean });
+    const sibling = db.productCategories.find((c) => c.id !== node.id && (c.parentId ?? null) === (node.parentId ?? null) && sameCategoryName(c.name, name));
+    if (sibling) throw new DomainError(`Esiste già «${sibling.name}» allo stesso livello.`);
+    let next: DemoDatabase = { ...db, productCategories: replaceById(db.productCategories, { ...node, name }) };
+    next = addAudit(next, ctx, { action: "categoria.rinominata", entityType: "product_category", entityId: node.id, summary: `Categoria «${node.name}» → «${name}»` });
+    return ok(next, { changed: true as boolean });
+  });
+
+/**
+ * 0019: disattiva o riattiva una categoria. Non si cancella mai: gli articoli già classificati la conservano e
+ * la mostrano; non si propone più per i nuovi. Disattivare una categoria disattiva le sottocategorie attive;
+ * riattivarla non le riattiva; una sottocategoria si riattiva solo con la categoria attiva.
+ */
+export const setProductCategoryActive: Action<SetActiveInput, { changed: boolean; children: string[] }> = (db, { id, active }, ctx) =>
+  guard(() => {
+    assertCan(ctx.user, "inventory.manage");
+    const node = findOrThrow(db.productCategories, id, "Categoria");
+    if (node.active === active) return ok(db, { changed: false as boolean, children: [] as string[] });
+    if (active) {
+      const parent = node.parentId ? db.productCategories.find((c) => c.id === node.parentId) : undefined;
+      if (parent && !parent.active) throw new DomainError(`La categoria superiore «${parent.name}» è disattivata: riattivala prima.`);
+      let next: DemoDatabase = { ...db, productCategories: replaceById(db.productCategories, { ...node, active: true }) };
+      next = addAudit(next, ctx, { action: "categoria.riattivata", entityType: "product_category", entityId: node.id, summary: `Riattivata la categoria «${node.name}»` });
+      return ok(next, { changed: true as boolean, children: [] as string[] });
+    }
+    const children = activeSubcategories(db, node.id);
+    const off = new Set([node.id, ...children.map((c) => c.id)]);
+    let next: DemoDatabase = { ...db, productCategories: db.productCategories.map((c) => (off.has(c.id) ? { ...c, active: false } : c)) };
+    const names = children.map((c) => c.name);
+    next = addAudit(next, ctx, {
+      action: "categoria.disattivata",
+      entityType: "product_category",
+      entityId: node.id,
+      summary: `Disattivata la categoria «${node.name}»${names.length ? ` (e ${names.length} sottocategorie: ${names.join(", ")})` : ""}`,
+    });
+    return ok(next, { changed: true as boolean, children: names });
   });

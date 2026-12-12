@@ -37,6 +37,40 @@ export function isPermanentWarehouse(w: Pick<Warehouse, "kind">): boolean {
   return w.kind === "principale" || w.kind === "deposito";
 }
 
+/**
+ * Ordine dell'elenco Movimenti: data/ora decrescente (il più recente in alto); a parità di istante (ad esempio
+ * «Affida e consuma», due operazioni registrate insieme) il numero dell'operazione CRESCENTE, così l'affidamento
+ * (numero più basso) sta sempre sopra il consumo. I movimenti senza operazione, a parità, vengono dopo le
+ * operazioni. Solo ordinamento in lista: nessun dato cambia.
+ */
+export function compareMovementGroups(
+  a: { occurredAt: string; operation: { number: string } | null },
+  b: { occurredAt: string; operation: { number: string } | null },
+): number {
+  if (a.occurredAt !== b.occurredAt) return b.occurredAt.localeCompare(a.occurredAt);
+  if (a.operation && b.operation) return a.operation.number.localeCompare(b.operation.number, "it", { numeric: true });
+  if (a.operation) return -1;
+  if (b.operation) return 1;
+  return 0;
+}
+
+/**
+ * Nome che il magazzino aveva al momento `at` (operazioni e fogli già registrati): il nome precedente alla prima
+ * rinomina successiva, altrimenti quello attuale. Lo storico (`warehouse_renames`) esiste dalla migrazione 0019:
+ * per le rinomine precedenti non c'è traccia e si mostra il nome attuale.
+ */
+export function warehouseNameAt(db: Pick<DemoDatabase, "warehouses" | "warehouseRenames">, warehouseId: ID, at: string): string | undefined {
+  const w = db.warehouses.find((x) => x.id === warehouseId);
+  if (!w) return undefined;
+  const t = Date.parse(at);
+  let first: { changedAt: string; oldName: string } | undefined;
+  for (const r of db.warehouseRenames) {
+    if (r.warehouseId !== warehouseId || !(Date.parse(r.changedAt) > t)) continue;
+    if (!first || Date.parse(r.changedAt) < Date.parse(first.changedAt)) first = r;
+  }
+  return first ? first.oldName : w.name;
+}
+
 /** Magazzino temporaneo (furgone, squadra, cantiere): riceve materiale solo per affidamento. */
 export function isTemporaryWarehouse(w: Pick<Warehouse, "kind">): boolean {
   return !isPermanentWarehouse(w);

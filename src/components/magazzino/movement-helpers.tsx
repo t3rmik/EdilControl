@@ -3,7 +3,7 @@
 import { useMemo } from "react";
 import { AlertTriangle, ArrowLeftRight, CheckCircle2, CircleSlash, PackageX } from "lucide-react";
 import type { DemoDatabase, StockMovement, Unit } from "@/types/domain";
-import { isPurchaseMovement, movementScope, movementSign, type StockLevel } from "@/lib/domain/inventory";
+import { isPurchaseMovement, movementScope, movementSign, type StockLevel, warehouseNameAt } from "@/lib/domain/inventory";
 import { userName } from "@/lib/domain/core";
 import { ceilToUnit } from "@/lib/domain/quantity";
 import { useCurrentUser, useDb, usePermission } from "@/store/hooks";
@@ -19,7 +19,8 @@ export interface RouteOptions {
 
 /** Descrizione testuale del percorso del movimento (da dove esce → dove entra). */
 export function movementRoute(db: DemoDatabase, m: StockMovement, { showSupplier = true }: RouteOptions = {}): string {
-  const wh = (id: string | null) => (id ? db.warehouses.find((w) => w.id === id)?.name ?? "Magazzino" : null);
+  // Nome del magazzino alla data del movimento (storico delle rinomine, 0019).
+  const wh = (id: string | null) => (id ? warehouseNameAt(db, id, m.occurredAt) ?? "Magazzino" : null);
   const site = m.siteId ? db.sites.find((s) => s.id === m.siteId)?.name ?? "Cantiere" : null;
   const supplier = showSupplier && m.supplierId ? db.suppliers.find((s) => s.id === m.supplierId)?.name ?? "Fornitore" : null;
   const from = wh(m.fromWarehouseId);

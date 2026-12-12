@@ -36,8 +36,8 @@ describe("Migrazione dei dati locali v2 → v3", () => {
   const { db, migratedFrom } = migrateStoredDatabase(structuredClone(stored));
 
   it("porta il documento alla versione corrente", () => {
-    expect(SCHEMA_VERSION).toBe(5);
-    expect(db.schemaVersion).toBe(5);
+    expect(SCHEMA_VERSION).toBe(6);
+    expect(db.schemaVersion).toBe(6);
     expect(migratedFrom).toBe(2);
   });
 
@@ -85,7 +85,7 @@ describe("Migrazione dei dati locali v2 → v3", () => {
     const v1 = structuredClone(stored);
     delete v1.workEntries;
     const res = migrateStoredDatabase({ ...v1, schemaVersion: 1 });
-    expect(res.db.schemaVersion).toBe(5);
+    expect(res.db.schemaVersion).toBe(6);
     expect(res.migratedFrom).toBe(1);
     expect(res.db.workEntries).toEqual([]);
     expect(res.db.movements).toEqual(v2Movements);

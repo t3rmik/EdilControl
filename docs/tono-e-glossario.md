@@ -44,6 +44,10 @@ aggiornare prima questo documento.
 | **ordine** (al fornitore) | acquisto, richiesta | Ordine di acquisto. Il **ricevimento** con DDT crea il carico «Acquisto». Residuo: «da ricevere». |
 | **movimento** | operazione, transazione | Entrata o uscita di magazzino. La giacenza è la somma dei movimenti. |
 | **carico / scarico** | prelievo, uscita | *Carico*: entrata (iniziale, acquisto, reso). *Scarico*: uscita verso il cantiere (consegna, rapportino, «Registra consumo»). Per l'operaio: «materiali utilizzati». |
+| **Carico cliente** | Carico | Nome dell'operazione di tipo `carico` registrata a mano: merce che arriva **dal cliente** in un magazzino fisso, con «Numero DDT del cliente» e «Data DDT del cliente». Il suggerimento sotto il tipo è «Materiale consegnato dal cliente, con il suo DDT». Non vale per l'inventario iniziale, che resta **«Inventario iniziale»** (stesso tipo interno, riconosciuto dal riferimento «Inventario iniziale»). Chiavi, SQL e movimento (`carico_iniziale`, «Carico iniziale») non cambiano. |
+| **Acquisto** | carico fornitore | Merce comprata da un fornitore: «Numero DDT del fornitore», «Data DDT». |
+| **disattivare** (ubicazione, categoria) | eliminare, cancellare | Impostazioni › Magazzino: la voce non si propone più ma resta leggibile dove è già usata; si riattiva. Disattivare un'ubicazione o una categoria disattiva anche le sue sotto-voci attive; riattivarla non le riattiva. |
+| **rinominare** (magazzino fisso) | modificare | Cambiano solo nome e indirizzo; codice e tipo restano. Le operazioni già registrate mostrano il nome di allora. |
 | **Registra consumo** | Materiale usato | Scarico diretto dal magazzino senza rapportino (solo titolare e capocantiere). |
 | **giacenza** | stock, disponibilità | Quantità calcolata dai movimenti, per magazzino o totale. |
 | **magazzino fisso / temporaneo** | magazzino virtuale | *Fisso*: principale o deposito. *Temporaneo*: furgone, squadra o magazzino di cantiere, sempre con un responsabile. |

@@ -599,6 +599,24 @@ L'operaio non ha `inventory.view`: arriva alla scheda dalla card «Materiale aff
 
 **Foglio di affidamento.** La pagina resta nella shell dell'app: barra laterale, intestazione, banner demo e navigazione mobile hanno `print:hidden`. Il foglio usa `@page { size: A4 }`, nessuna libreria. Contiene numero, data, da → a, targa (`plate_snapshot`), responsabile, cantiere, righe, spazi firma e «Documento interno, non è un DDT». Un'operazione non visibile mostra «non trovata», senza errori.
 
+## 6octies. Impostazioni › Magazzino (0019)
+
+**Pagina.** `/impostazioni/magazzino` (`src/components/impostazioni/warehouse-settings.tsx`), solo per chi ha `warehouses.manage` e `inventory.manage` (titolare); gli altri vedono «Sezione non disponibile». Voce «Impostazioni magazzino» nel gruppo Azienda e scheda in Impostazioni. Tre sezioni a una colonna (375 px): magazzini fissi, ubicazioni (per magazzino, due livelli), categorie (due livelli). Furgoni, squadre e magazzini di cantiere restano in «Furgoni e squadre», con un collegamento.
+
+**Regole.**
+- Nulla si cancella. Le voci disattivate non si propongono più nei menu (`locationsOf`, `mainCategories`, `subcategoriesOf`) ma restano sugli articoli; nella scheda articolo il valore già assegnato e disattivato compare come «(disattivata)» e si può salvare così com'è.
+- Disattivare un'ubicazione o una categoria disattiva nella stessa transazione le sotto-voci attive; la conferma le conta e le elenca, l'audit (`details.children`) le registra. Riattivare il padre non riattiva le figlie; una figlia si riattiva solo con il padre attivo. Una voce disattivata non si rinomina.
+- Nomi unici tra fratelli, maiuscole indifferenti (indici esistenti più controllo esplicito con messaggio). Le ubicazioni di un magazzino chiuso non si modificano.
+- Magazzini fissi: `rename_warehouse` cambia solo nome (1–80, unico tra gli aperti) e indirizzo (≤ 200). Il principale non si chiude; un deposito non si chiude se è l'ultimo fisso attivo: il conteggio avviene in `close_warehouse` dopo il lock `mov:` dell'organizzazione, quindi due chiusure concorrenti si serializzano.
+- Ripetere la stessa richiesta (stesso nome, stato già raggiunto) restituisce `false` senza audit: idempotenza naturale, senza chiave client, perché queste funzioni non registrano flussi.
+- Solo online: comandi `warehouses.rename`, `locations.rename`, `locations.active`, `categories.rename`, `categories.active`, fuori da `QUEUED_COMMANDS`. In modalità Supabase senza rete i pulsanti sono disattivati con «Serve la connessione».
+
+**Nome storico dei magazzini.** `stock_operations` conserva solo `plate_snapshot`: i nomi si leggono da `warehouses` tramite id. La 0019 aggiunge `warehouse_renames` (immutabile, scritta da un trigger su ogni cambio di nome o indirizzo) e `warehouseNameAt(db, id, data)`, usata da foglio di stampa, dettaglio dei temporanei ed elenco movimenti. Limiti: vale solo per le rinomine fatte dopo la 0019; rapportini, ricevimenti, notifiche e audit già scritti mostrano il nome attuale o il testo salvato allora.
+
+**Privilegi.** La 0019 revoca a `authenticated` l'`UPDATE (name, code, address, plate)` diretto su `warehouses` concesso dalla 0006: nessun codice lo usava; nome e indirizzo passano da `rename_warehouse`, codice e targa non si cambiano più dal client.
+
+**Etichette e stampa.** `operationLabel(op)` (`src/config/labels.ts`) è l'unico nome delle operazioni nelle schermate: `carico` → «Carico cliente», salvo l'inventario iniziale (riferimento «Inventario iniziale») → «Inventario iniziale». Il foglio `/magazzino/operazioni/[id]/stampa` porta in basso a destra «Generato il gg/mm/aaaa hh:mm» (`formatGeneratedAt`, Europe/Rome), aggiornato all'apertura e a ogni stampa.
+
 ## 7. Messa in produzione
 
 ### GitHub

@@ -10,10 +10,10 @@ import { StatusBadge } from "@/components/shared/status-badge";
 import { EmptyState } from "@/components/shared/empty-state";
 import { NotFoundState } from "@/components/shared/misc";
 import { useCurrentUser, useDb, usePermission } from "@/store/hooks";
-import { defaultWarehouse, stockIndexOf } from "@/lib/domain/inventory";
+import { defaultWarehouse, stockIndexOf, warehouseNameAt } from "@/lib/domain/inventory";
 import { employeeName, userName } from "@/lib/domain/core";
 import { canCountWarehouse, residualLines, returnPlan, visibleTemporaryWarehouses } from "@/features/inventory/temporary";
-import { ADJUSTMENT_REASON, STOCK_OPERATION_KIND, WAREHOUSE_CLOSED, WAREHOUSE_KIND } from "@/config/labels";
+import { ADJUSTMENT_REASON, WAREHOUSE_CLOSED, WAREHOUSE_KIND, operationLabel } from "@/config/labels";
 import { formatDateTime, formatQty } from "@/lib/utils/format";
 import type { StockOperationInput } from "@/lib/validation/schemas";
 import type { ID, StockCount, StockMovement, StockOperation } from "@/types/domain";
@@ -73,7 +73,8 @@ export function TemporaryWarehouseDetail({ id }: { id: ID }) {
   const active = w.active;
   const site = w.siteId ? db.sites.find((s) => s.id === w.siteId) : null;
   const productOf = (pid: ID) => db.products.find((p) => p.id === pid);
-  const whName = (wid: ID | null) => (wid ? (db.warehouses.find((x) => x.id === wid)?.name ?? "Magazzino") : "—");
+  // Nome del magazzino alla data dell'operazione (storico delle rinomine, 0019), non quello di oggi.
+  const whName = (wid: ID | null, at: string) => (wid ? (warehouseNameAt(db, wid, at) ?? "Magazzino") : "—");
   const openReturnAll = () =>
     setReturnPreset(operationPreset({ kind: "rientro", fromWarehouseId: w.id, toWarehouseId: defaultWarehouse(db)?.id ?? null, lines: returnPlan(residuals).lines }));
 
@@ -167,7 +168,7 @@ export function TemporaryWarehouseDetail({ id }: { id: ID }) {
               {history.map((h) => {
                 if (h.type === "op") {
                   const { op } = h;
-                  const label = op.adjustmentReason ? `Conta · ${ADJUSTMENT_REASON[op.adjustmentReason].label}` : STOCK_OPERATION_KIND[op.kind].label;
+                  const label = op.adjustmentReason ? `Conta · ${ADJUSTMENT_REASON[op.adjustmentReason].label}` : operationLabel(op);
                   return (
                     <li key={`op-${op.id}`} className="py-2.5">
                       <details>
@@ -176,7 +177,7 @@ export function TemporaryWarehouseDetail({ id }: { id: ID }) {
                           <span className="font-mono text-xs">{op.number}</span>
                           <span className="text-muted-foreground">{formatDateTime(op.occurredAt)}</span>
                           <span className="flex min-w-0 flex-wrap items-center gap-1 text-muted-foreground-strong">
-                            {whName(op.fromWarehouseId)}<ArrowRight className="size-3" aria-label="verso" />{op.toWarehouseId ? whName(op.toWarehouseId) : op.siteId ? (db.sites.find((s) => s.id === op.siteId)?.name ?? "Cantiere") : "—"}
+                            {whName(op.fromWarehouseId, op.occurredAt)}<ArrowRight className="size-3" aria-label="verso" />{op.toWarehouseId ? whName(op.toWarehouseId, op.occurredAt) : op.siteId ? (db.sites.find((s) => s.id === op.siteId)?.name ?? "Cantiere") : "—"}
                           </span>
                           <span className="text-muted-foreground">· {h.lines.length} {h.lines.length === 1 ? "riga" : "righe"} · {userName(db, op.userId)}</span>
                         </summary>

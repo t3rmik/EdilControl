@@ -1,5 +1,6 @@
 "use client";
 
+import { compareMovementGroups } from "@/lib/domain/inventory";
 import { PendingOperations } from "@/components/outbox/pending-operations";
 import { useMemo, useState } from "react";
 import Link from "next/link";
@@ -10,7 +11,7 @@ import { StatusBadge } from "@/components/shared/status-badge";
 import { EmptyState } from "@/components/shared/empty-state";
 import { Mono } from "@/components/shared/misc";
 import { useDb, useVisibleSiteIds } from "@/store/hooks";
-import { MOVEMENT_TYPE, STOCK_OPERATION_KIND, UNIT } from "@/config/labels";
+import { MOVEMENT_TYPE, STOCK_OPERATION_KIND, UNIT, operationLabel } from "@/config/labels";
 import { PERIODS, inPeriod, todayISO, type PeriodKey } from "@/lib/utils/dates";
 import { formatDateTime } from "@/lib/utils/format";
 import { cn } from "@/lib/utils";
@@ -87,7 +88,7 @@ export function MovementsTab() {
         if (m.occurredAt > g.occurredAt) g.occurredAt = m.occurredAt;
       } else byKey.set(key, { key, operation: op, movements: [m], occurredAt: op?.occurredAt ?? m.occurredAt });
     }
-    return [...byKey.values()].sort((a, b) => b.occurredAt.localeCompare(a.occurredAt));
+    return [...byKey.values()].sort(compareMovementGroups);
   })();
   const exportCsv = () => {
     const headers = ["Data", "Operazione", "Tipo", "Verso", "Codice", "Articolo", "Quantità", "Unità", "Da magazzino", "A magazzino", "Cantiere"];
@@ -201,7 +202,7 @@ export function MovementsTab() {
                   <span className="min-w-0 flex-1 space-y-1">
                     <span className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
                       <Mono className="text-sm font-semibold text-navy">{op.number}</Mono>
-                      <StatusBadge def={def} label={def.label} />
+                      <StatusBadge def={def} label={operationLabel(op)} />
                       <span className="text-xs text-muted-foreground">
                         {g.movements.length === total ? `${total} ${total === 1 ? "riga" : "righe"}` : `${g.movements.length} di ${total} righe`}
                       </span>

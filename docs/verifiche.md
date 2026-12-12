@@ -162,6 +162,21 @@ collegamento con rollback completo (stato SQL confrontato prima e dopo), retry d
 chiave con contenuto diverso, due lavori oltre il disponibile rifiutati all'invio, privilegi e catalogo.
 **Nessuna prova su Supabase reale**; il client in modalità Supabase non usa ancora le RPC della 0018.
 
+## Pacchetto Impostazioni › Magazzino (migrazione 0019, 11 dicembre 2026)
+
+Esiti nella sezione «Impostazioni › Magazzino» del riepilogo di consegna; qui la sintesi per tipo di prova.
+
+| Tipo | Comando | Cosa prova |
+|---|---|---|
+| Vitest | `npm test` (`tests/impostazioni-magazzino.test.ts`) | azioni TypeScript: permessi, rinomine, duplicati, cascata e riattivazione, chiusura dell'ultimo fisso, nome storico, comandi remoti fuori coda, «Carico cliente» / «Inventario iniziale», «Generato il» (CET, CEST, mezzanotte, capodanno, cambio d'ora) |
+| PGlite | `npm run db:verify` (sezione `impostazioniMagazzino`) | funzioni della 0019 con capocantiere, operaio e anon rifiutati, duplicati tra fratelli, ubicazione di un altro magazzino, cascata con audit, storico immutabile, `UPDATE` diretto revocato, registro dei movimenti invariato, privilegi e catalogo |
+| PGlite, controprova | `EDIL_SKIP_MIGRATIONS=20261210000019 EDIL_VERIFY_ONLY=impostazioniMagazzino npm run db:verify` | senza la 0019 i controlli nuovi falliscono |
+| PGlite, rollback | `npm run db:verify:rollback` | 0019: catalogo identico dopo la down, riapplicazione identica, rifiuto con storico presente |
+| PostgreSQL 16 reale | `npm run db:verify:concurrency` (scenario 11) | due chiusure concorrenti degli ultimi due depositi: una riesce, l'altra attende il lock e riceve `EC_STATO`; resta un fisso attivo |
+| Demo Chromium 375 px | Playwright | pagina Impostazioni › Magazzino, «Carico cliente» e DDT del cliente nel modulo, PDF A4 di una pagina con «Generato il», nome d'epoca dopo una rinomina |
+
+**Nessuna prova su Supabase reale.**
+
 ## Non verificato
 
 - Nessun progetto Supabase reale è stato creato: RLS e RPC sono verificate solo in PGlite

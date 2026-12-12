@@ -2,7 +2,7 @@ import type { DemoDatabase, ID, Product, ProductCategoryNode, StockOperation, Un
 import { type Action, DomainError, addAudit, assertCan, guard, iso, nextNumber, ok, roundQty } from "@/lib/domain/core";
 import { applyMovements, isPermanentWarehouse, type MovementDraft } from "@/lib/domain/inventory";
 import { quantityError } from "@/lib/domain/quantity";
-import { UNIT } from "@/config/labels";
+import { INITIAL_INVENTORY_REF, UNIT } from "@/config/labels";
 import { findCategory } from "./categories";
 
 /**
@@ -483,7 +483,7 @@ export const importInitialInventory: Action<InitialInventoryInput, InitialInvent
     const operationId = ctx.newId();
     const op: StockOperation = {
       id: operationId, number, kind: "carico", fromWarehouseId: null, toWarehouseId: w.id, siteId: null, supplierId: null, employeeId: null,
-      plateSnapshot: null, note: "Inventario iniziale", reason: "", documentRef: "Inventario iniziale", userId: ctx.user.id,
+      plateSnapshot: null, note: INITIAL_INVENTORY_REF, reason: "", documentRef: INITIAL_INVENTORY_REF, userId: ctx.user.id,
       operationKey: key, occurredAt: iso(ctx.now), createdAt: iso(ctx.now), countId: null, adjustmentReason: null,
     };
     // Righe ordinate per articolo, numerate da 1: stesse chiavi del server.

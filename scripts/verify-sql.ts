@@ -121,7 +121,7 @@ async function main() {
   }
 
   if (only) {
-    const sections: Record<string, (c: Pick<Ctx, "db" | "one" | "as" | "fails">) => Promise<void>> = { consumiAffidati: consumiAffidatiChecks, lavoriOperai: lavoriOperaiChecks };
+    const sections: Record<string, (c: Pick<Ctx, "db" | "one" | "as" | "fails">) => Promise<void>> = { consumiAffidati: consumiAffidatiChecks, lavoriOperai: lavoriOperaiChecks, impostazioniMagazzino: impostazioniMagazzinoChecks };
     if (!sections[only]) throw new Error(`EDIL_VERIFY_ONLY: sezione sconosciuta ${only}`);
     await sections[only]({ db, one, as, fails });
     await db.exec("reset role");
@@ -277,6 +277,7 @@ async function main() {
   await temporaryChecks({ db, one, as, fails });
   await consumiAffidatiChecks({ db, one, as, fails });
   await lavoriOperaiChecks({ db, one, as, fails });
+  await impostazioniMagazzinoChecks({ db, one, as, fails });
 
   await db.exec("reset role");
   await db.close();
@@ -892,7 +893,8 @@ async function ledgerChecks({ db, one, as, fails, requestId, itemId, deliveryKey
   // --- Audit con {old, new} --------------------------------------------------------------
   console.log("\nAudit");
   await as("admin");
-  await db.query("update warehouses set address = 'Via verifica 1' where id = $1", [WH_DEPOSITO]);
+  // 0019: nome e indirizzo si cambiano solo con rename_warehouse (scrittura diretta revocata).
+  await db.query("select public.rename_warehouse($1, (select name from warehouses where id = $1), 'Via verifica 1')", [WH_DEPOSITO]);
   await db.exec("reset role");
   const movAudit = await one<{ ok: boolean }>(
     "select (details->'new'->>'id') = $1::text and details->'old' = 'null'::jsonb as ok from audit_logs where entity_type = 'stock_movements' and entity_id = $1::uuid", [m1]);
@@ -3119,6 +3121,326 @@ async function lavoriOperaiChecks({ db, one, as, fails }: Pick<Ctx, "db" | "one"
     const bad = rows.filter((r) => !/^\s*declare[\s\S]*?begin\s*perform public\._lav_lock\(/i.test(r.src) || r.src.includes("'mov:'"));
     return [rows.length === 4 && bad.length === 0, bad.map((b) => b.proname).join(", ")];
   });
+}
+
+const ORG_C = "c0000000-0000-4000-8000-000000000001";
+const ORG_C_ADMIN = "c0000000-0000-4000-8000-0000000000aa";
+
+/** 0019: Impostazioni › Magazzino (rinomina, disattiva, riattiva; ultimo magazzino fisso; storico dei nomi). */
+async function impostazioniMagazzinoChecks({ db, one, as, fails }: Pick<Ctx, "db" | "one" | "as" | "fails">) {
+  console.log("\nImpostazioni › Magazzino (0019)");
+  const code = (msg: string | null) => (msg === null ? "nessun errore" : (/(EC_[A-Z]+)/.exec(msg)?.[1] ?? msg));
+  const safe = async (name: string, fn: () => Promise<[boolean, string?]>) => {
+    try {
+      const [ok, detail] = await fn();
+      check(name, ok, detail ?? "");
+    } catch (e) {
+      check(name, false, (e as Error).message);
+    }
+  };
+  const su = async () => db.exec("reset role");
+  const val = async <T,>(sql: string, params: unknown[] = []) => (await one<{ v: T }>(sql, params))!.v;
+  const ledger = async () => { await su(); return JSON.stringify((await db.query("select count(*)::int n, coalesce(max(seq), 0)::text s, md5(coalesce(string_agg(id::text || quantity::text, ',' order by id), '')) h from stock_movements")).rows[0]); };
+  const audits = async (action: string, id: string) => { await su(); return Number(await val<number>("select count(*)::int as v from audit_logs where action = $1 and entity_id = $2", [action, id])); };
+  const asOrgC = async () => {
+    await su();
+    await db.query("select set_config('request.jwt.claim.sub', $1, false)", [ORG_C_ADMIN]);
+    await db.exec("set role authenticated");
+  };
+  const ledger0 = await ledger();
+
+  // --- Privilegi e catalogo ------------------------------------------------------------------
+  const FNS = ["rename_warehouse", "rename_location", "set_location_active", "rename_product_category", "set_product_category_active", "close_warehouse"];
+  await safe("RPC 0019: SECURITY DEFINER, search_path=public, eseguibili da authenticated e non da anon", async () => {
+    await su();
+    const rows = (await db.query<{ proname: string; def: boolean; cfg: string; auth: boolean; anon: boolean }>(
+      `select p.proname, p.prosecdef def, array_to_string(p.proconfig, ',') cfg,
+              has_function_privilege('authenticated', p.oid, 'execute') auth, has_function_privilege('anon', p.oid, 'execute') anon
+         from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname = 'public' and p.proname = any($1)`, [FNS])).rows;
+    const bad = rows.filter((r) => !r.def || r.cfg !== "search_path=public" || !r.auth || r.anon);
+    return [rows.length === FNS.length && bad.length === 0, JSON.stringify(bad)];
+  });
+  await safe("log_warehouse_rename (trigger) non eseguibile da authenticated né anon", async () => {
+    await su();
+    const r = await one<{ a: boolean; b: boolean }>("select has_function_privilege('authenticated', 'public.log_warehouse_rename()', 'execute') a, has_function_privilege('anon', 'public.log_warehouse_rename()', 'execute') b");
+    return [r!.a === false && r!.b === false];
+  });
+
+  // --- Dati di prova (inventati) -------------------------------------------------------------
+  await as("admin");
+  const depA = await val<string>("select public.create_warehouse($1::jsonb) as v", [JSON.stringify({ kind: "deposito", name: "VER19 Deposito A", code: "VER19-A", address: "Via Prova 1" })]);
+  const depB = await val<string>("select public.create_warehouse($1::jsonb) as v", [JSON.stringify({ kind: "deposito", name: "VER19 Deposito B", code: "VER19-B", address: "" })]);
+  const loc = async (wh: string, parent: string | null, name: string) => val<string>("select public.create_location($1, $2, $3) as v", [wh, parent, name]);
+  const scaffA = await loc(depA, null, "Scaffale A");
+  const a1 = await loc(depA, scaffA, "A1");
+  const a2 = await loc(depA, scaffA, "A2");
+  const scaffB = await loc(depA, null, "Scaffale B");
+  const b1 = await loc(depA, scaffB, "B1");
+  const cat = async (parent: string | null, name: string) => val<string>("select public.create_product_category($1, $2) as v", [parent, name]);
+  const catT = await cat(null, "VER19 TUBI");
+  const subRame = await cat(catT, "Rame");
+  const subPvc = await cat(catT, "PVC");
+  const catR = await cat(null, "VER19 RACCORDI");
+  const subR = await cat(catR, "Rame");
+  await su();
+  const productCem = await val<string>("select id::text as v from products where organization_id = $1 and sku = 'CEM-001'", [ORG]);
+  const tempWh = await val<string>("select id::text as v from warehouses where organization_id = $1 and active and kind not in ('principale','deposito') order by code limit 1", [ORG]);
+
+  // --- Permessi: capocantiere, operaio, anon --------------------------------------------------
+  const calls: [string, unknown[]][] = [
+    ["select public.rename_warehouse($1, 'X', '')", [depA]],
+    ["select public.rename_location($1, 'X')", [scaffA]],
+    ["select public.set_location_active($1, false)", [scaffA]],
+    ["select public.rename_product_category($1, 'X')", [catT]],
+    ["select public.set_product_category_active($1, false)", [catT]],
+    ["select public.close_warehouse($1)", [depB]],
+  ];
+  for (const who of ["luca", "giuseppe"] as const) {
+    await safe(`${who === "luca" ? "capocantiere" : "operaio"}: tutte le funzioni 0019 rifiutate (EC_PERMESSO), nulla cambia`, async () => {
+      await as(who);
+      const res = [];
+      for (const [sql, p] of calls) res.push(code(await fails(sql, p)));
+      await su();
+      const unchanged = (await val<string>("select name as v from warehouses where id = $1", [depA])) === "VER19 Deposito A"
+        && (await val<boolean>("select active as v from warehouse_locations where id = $1", [scaffA])) === true
+        && (await val<string>("select name as v from product_categories where id = $1", [catT])) === "VER19 TUBI"
+        && (await val<boolean>("select active as v from warehouses where id = $1", [depB])) === true;
+      return [res.every((r) => r === "EC_PERMESSO") && unchanged, res.join(",")];
+    });
+  }
+  await safe("anon: nessuna funzione 0019 eseguibile", async () => {
+    await as(null);
+    await db.exec("set role anon");
+    const res = [];
+    for (const [sql, p] of calls) res.push(await fails(sql, p));
+    await su();
+    return [res.every((r) => r !== null)];
+  });
+
+  // --- Magazzini fissi: rinomina --------------------------------------------------------------
+  console.log("\n  Rinomina dei magazzini fissi");
+  await safe("titolare rinomina nome e indirizzo; codice, tipo, targa e responsabile invariati; audit con vecchio/nuovo", async () => {
+    await as("admin");
+    const changed = await val<boolean>("select public.rename_warehouse($1, 'VER19 Deposito Nord', 'Via Nuova 2') as v", [depA]);
+    await su();
+    const w = await one<{ name: string; address: string; code: string; kind: string; plate: string | null; resp: string | null }>(
+      "select name, address, code, kind, plate, responsible_employee_id::text resp from warehouses where id = $1", [depA]);
+    const a = await one<{ o: string; n: string }>("select details->'old'->>'name' o, details->'new'->>'name' n from audit_logs where action = 'magazzino.rinominato' and entity_id = $1", [depA]);
+    return [changed === true && w!.name === "VER19 Deposito Nord" && w!.address === "Via Nuova 2" && w!.code === "VER19-A" && w!.kind === "deposito"
+      && w!.plate === null && a?.o === "VER19 Deposito A" && a?.n === "VER19 Deposito Nord", JSON.stringify({ w, a })];
+  });
+  await safe("storico dei nomi: una riga con vecchio e nuovo nome e indirizzo", async () => {
+    await su();
+    const r = (await db.query<{ old_name: string; new_name: string; old_address: string; new_address: string }>(
+      "select old_name, new_name, old_address, new_address from warehouse_renames where warehouse_id = $1", [depA])).rows;
+    return [r.length === 1 && r[0].old_name === "VER19 Deposito A" && r[0].new_name === "VER19 Deposito Nord" && r[0].old_address === "Via Prova 1" && r[0].new_address === "Via Nuova 2", JSON.stringify(r)];
+  });
+  await safe("rinomina ripetuta uguale: nessuna modifica, nessun audit né storico in più", async () => {
+    await as("admin");
+    const changed = await val<boolean>("select public.rename_warehouse($1, ' VER19 Deposito Nord ', 'Via Nuova 2') as v", [depA]);
+    const n = await audits("magazzino.rinominato", depA);
+    const h = await val<number>("select count(*)::int as v from warehouse_renames where warehouse_id = $1", [depA]);
+    return [changed === false && n === 1 && h === 1];
+  });
+  await safe("nome già usato da un altro magazzino aperto (maiuscole diverse) → EC_DATI", async () => {
+    await as("admin");
+    const e = await fails("select public.rename_warehouse($1, 'ver19 deposito b', '')", [depA]);
+    return [code(e) === "EC_DATI", e ?? ""];
+  });
+  await safe("magazzino temporaneo → EC_DATI (si gestisce da Furgoni e squadre)", async () => {
+    await as("admin");
+    const e = await fails("select public.rename_warehouse($1, 'Nuovo', '')", [tempWh]);
+    return [code(e) === "EC_DATI" && /Furgoni e squadre/.test(e ?? ""), e ?? ""];
+  });
+  await safe("nome vuoto o troppo lungo, indirizzo troppo lungo → EC_DATI", async () => {
+    await as("admin");
+    const r = [await fails("select public.rename_warehouse($1, '  ', '')", [depA]), await fails("select public.rename_warehouse($1, $2, '')", [depA, "x".repeat(81)]),
+      await fails("select public.rename_warehouse($1, 'Ok', $2)", [depA, "x".repeat(201)])];
+    return [r.every((e) => code(e) === "EC_DATI"), r.join(" | ")];
+  });
+  await safe("scrittura diretta di nome, codice, indirizzo o targa negata anche al titolare", async () => {
+    await as("admin");
+    const r = [await fails("update warehouses set name = 'Diretto' where id = $1", [depA]), await fails("update warehouses set code = 'ZZZ' where id = $1", [depA]),
+      await fails("update warehouses set address = 'x' where id = $1", [depA]), await fails("update warehouses set plate = 'AB123CD' where id = $1", [tempWh])];
+    return [r.every((e) => e !== null), r.join(" | ")];
+  });
+  await safe("warehouse_renames immutabile: UPDATE, DELETE e TRUNCATE rifiutati anche al proprietario; nessuna scrittura via API", async () => {
+    await su();
+    const r = [await fails("update warehouse_renames set new_name = 'x' where warehouse_id = $1", [depA]), await fails("delete from warehouse_renames where warehouse_id = $1", [depA]),
+      await fails("truncate warehouse_renames")];
+    await as("admin");
+    const api = await fails("insert into warehouse_renames (organization_id, warehouse_id, old_name, old_address, new_name, new_address) values ($1, $2, 'a', '', 'b', '')", [ORG, depA]);
+    return [r.every((e) => e !== null) && api !== null, [...r, api].join(" | ")];
+  });
+  await safe("storico dei nomi: leggibile dal titolare e da chi vede il magazzino; non da un'altra organizzazione", async () => {
+    await as("admin");
+    const admin = await val<number>("select count(*)::int as v from warehouse_renames where warehouse_id = $1", [depA]);
+    await as("luca");
+    const luca = await val<number>("select count(*)::int as v from warehouse_renames where warehouse_id = $1", [depA]);
+    await su();
+    await db.query("insert into organizations (id, name) values ($1, 'Impresa C (test)') on conflict (id) do nothing", [ORG_C]);
+    await db.query("insert into auth.users (id) values ($1) on conflict (id) do nothing", [ORG_C_ADMIN]);
+    await db.query("insert into profiles (user_id, organization_id, full_name, role) select $1, $2, 'Admin impresa C', 'admin' where not exists (select 1 from profiles where user_id = $1)", [ORG_C_ADMIN, ORG_C]);
+    await asOrgC();
+    const other = await val<number>("select count(*)::int as v from warehouse_renames");
+    await su();
+    return [admin === 1 && luca === 1 && other === 0, `${admin} ${luca} ${other}`];
+  });
+  await safe("magazzino di un'altra organizzazione: rinomina e chiusura rifiutate (non trovato)", async () => {
+    await asOrgC();
+    const r = [await fails("select public.rename_warehouse($1, 'Mio', '')", [depB]), await fails("select public.close_warehouse($1)", [depB]),
+      await fails("select public.rename_location($1, 'Mio')", [scaffA]), await fails("select public.set_location_active($1, false)", [scaffA]),
+      await fails("select public.rename_product_category($1, 'Mia')", [catT]), await fails("select public.set_product_category_active($1, false)", [catT])];
+    await su();
+    return [r.every((e) => code(e) === "EC_DATI"), r.join(" | ")];
+  });
+
+  // --- Chiusura: ultimo magazzino fisso e principale -----------------------------------------
+  console.log("\n  Chiusura dei magazzini fissi");
+  await safe("principale: non si chiude (EC_STATO con messaggio chiaro), resta attivo", async () => {
+    await as("admin");
+    const e = await fails("select public.close_warehouse($1)", [WH_CENTRAL]);
+    await su();
+    return [code(e) === "EC_STATO" && /principale/.test(e ?? "") && (await val<boolean>("select active as v from warehouses where id = $1", [WH_CENTRAL])) === true, e ?? ""];
+  });
+  await safe("deposito vuoto con un altro fisso attivo: si chiude; ripetizione innocua (true)", async () => {
+    await as("admin");
+    const first = await val<boolean>("select public.close_warehouse($1) as v", [depB]);
+    const again = await val<boolean>("select public.close_warehouse($1) as v", [depB]);
+    return [first === false && again === true];
+  });
+  await safe("ultimo magazzino fisso attivo (organizzazione senza principale): chiusura rifiutata, resta attivo", async () => {
+    await asOrgC();
+    const c1 = await val<string>("select public.create_warehouse($1::jsonb) as v", [JSON.stringify({ kind: "deposito", name: "C Deposito 1", code: "C-1" })]);
+    const c2 = await val<string>("select public.create_warehouse($1::jsonb) as v", [JSON.stringify({ kind: "deposito", name: "C Deposito 2", code: "C-2" })]);
+    const first = await fails("select public.close_warehouse($1)", [c1]);
+    const last = await fails("select public.close_warehouse($1)", [c2]);
+    await su();
+    const active = await val<number>("select count(*)::int as v from warehouses where organization_id = $1 and active", [ORG_C]);
+    return [first === null && code(last) === "EC_STATO" && /ultimo magazzino fisso/.test(last ?? "") && active === 1, `${first} | ${last} | attivi ${active}`];
+  });
+  await safe("controlli precedenti di close_warehouse conservati: deposito con giacenza rifiutato", async () => {
+    await as("admin");
+    const e = await fails("select public.close_warehouse($1)", ["de000000-0005-4000-8000-000000000002"]);
+    await su();
+    const stock = await val<number>(`select count(*)::int as v from (select product_id from stock_movements where to_warehouse_id = $1 or from_warehouse_id = $1 group by product_id
+      having sum(case when to_warehouse_id = $1 then quantity else -quantity end) <> 0) x`, ["de000000-0005-4000-8000-000000000002"]);
+    return [stock === 0 ? e === null : code(e) === "EC_STATO", `${e} (articoli in giacenza ${stock})`];
+  });
+
+  // --- Ubicazioni ----------------------------------------------------------------------------
+  console.log("\n  Ubicazioni e sotto-ubicazioni");
+  await safe("rinomina ubicazione e sotto-ubicazione; audit con vecchio/nuovo; uguale = nessun audit", async () => {
+    await as("admin");
+    const r1 = await val<boolean>("select public.rename_location($1, 'Scaffale Alto') as v", [scaffA]);
+    const r2 = await val<boolean>("select public.rename_location($1, 'A-01') as v", [a1]);
+    const r3 = await val<boolean>("select public.rename_location($1, 'Scaffale Alto') as v", [scaffA]);
+    const n = await audits("ubicazione.rinominata", scaffA);
+    return [r1 && r2 && r3 === false && n === 1];
+  });
+  await safe("nome duplicato tra fratelli rifiutato (anche maiuscole diverse); stesso nome in un altro ramo ammesso", async () => {
+    await as("admin");
+    const dupTop = await fails("select public.rename_location($1, 'scaffale alto')", [scaffB]);
+    const dupSub = await fails("select public.rename_location($1, 'a2')", [a1]);
+    const otherBranch = await fails("select public.rename_location($1, 'A-01')", [b1]);
+    return [code(dupTop) === "EC_DATI" && code(dupSub) === "EC_DATI" && otherBranch === null, `${dupTop} | ${dupSub} | ${otherBranch}`];
+  });
+  await safe("ubicazione di un altro magazzino: l'articolo non si può collocare lì (padre/figlio nello stesso magazzino)", async () => {
+    await as("admin");
+    const e = await fails("select public.set_product_location($1, $2, $3)", [productCem, WH_CENTRAL, a1]);
+    return [code(e) === "EC_DATI", e ?? ""];
+  });
+  await safe("disattiva il padre con articoli dentro: disattivate anche le figlie attive, audit con l'elenco; l'articolo resta collocato e leggibile", async () => {
+    await as("admin");
+    await db.query("select public.set_product_location($1, $2, $3)", [productCem, depA, a2]);
+    const changed = await val<boolean>("select public.set_location_active($1, false) as v", [scaffA]);
+    await su();
+    const st = (await db.query<{ id: string; active: boolean }>("select id::text, active from warehouse_locations where id = any($1::uuid[])", [[scaffA, a1, a2]])).rows;
+    const children = await val<string[]>("select details->'children' as v from audit_logs where action = 'ubicazione.disattivata' and entity_id = $1", [scaffA]);
+    const placed = await val<string>("select l.name as v from product_locations pl join warehouse_locations l on l.id = pl.location_id where pl.product_id = $1 and pl.warehouse_id = $2", [productCem, depA]);
+    return [changed === true && st.every((r) => !r.active) && JSON.stringify(children) === JSON.stringify(["A-01", "A2"]) && placed === "A2", JSON.stringify({ st, children, placed })];
+  });
+  await safe("voce disattivata: non assegnabile, non rinominabile, figlia non riattivabile a padre disattivo", async () => {
+    await as("admin");
+    const assign = await fails("select public.set_product_location($1, $2, $3)", [productCem, depA, a1]);
+    const rename = await fails("select public.rename_location($1, 'Nuovo')", [scaffA]);
+    const child = await fails("select public.set_location_active($1, true)", [a1]);
+    return [code(assign) === "EC_STATO" && code(rename) === "EC_STATO" && code(child) === "EC_STATO", `${assign} | ${rename} | ${child}`];
+  });
+  await safe("riattivare il padre non riattiva le figlie; poi la figlia si riattiva; ripetizione = false senza audit", async () => {
+    await as("admin");
+    const p = await val<boolean>("select public.set_location_active($1, true) as v", [scaffA]);
+    await su();
+    const kids = (await db.query<{ active: boolean }>("select active from warehouse_locations where parent_id = $1", [scaffA])).rows;
+    await as("admin");
+    const c = await val<boolean>("select public.set_location_active($1, true) as v", [a1]);
+    const again = await val<boolean>("select public.set_location_active($1, true) as v", [a1]);
+    const n = await audits("ubicazione.riattivata", a1);
+    return [p && kids.every((k) => !k.active) && c && again === false && n === 1];
+  });
+  await safe("ubicazioni: nessuna cancellazione né scrittura diretta via API", async () => {
+    await as("admin");
+    const r = [await fails("delete from warehouse_locations where id = $1", [b1]), await fails("update warehouse_locations set name = 'x' where id = $1", [b1]),
+      await fails("update warehouse_locations set active = false where id = $1", [b1])];
+    await su();
+    const still = await val<boolean>("select active as v from warehouse_locations where id = $1", [b1]);
+    return [still === true && r.every((e) => e !== null), r.join(" | ")];
+  });
+  await safe("magazzino chiuso: le sue ubicazioni non si rinominano (EC_STATO)", async () => {
+    await as("admin");
+    await su();
+    const locB = await val<string>("insert into warehouse_locations (organization_id, warehouse_id, name) values ($1, $2, 'Su chiuso') returning id::text as v", [ORG, depB]);
+    await as("admin");
+    const e = await fails("select public.rename_location($1, 'Altro')", [locB]);
+    return [code(e) === "EC_STATO", e ?? ""];
+  });
+
+  // --- Categorie -----------------------------------------------------------------------------
+  console.log("\n  Categorie e sottocategorie");
+  await safe("rinomina categoria e sottocategoria; uguale = nessun audit", async () => {
+    await as("admin");
+    const r1 = await val<boolean>("select public.rename_product_category($1, 'VER19 TUBAZIONI') as v", [catT]);
+    const r2 = await val<boolean>("select public.rename_product_category($1, 'Rame cotto') as v", [subRame]);
+    const r3 = await val<boolean>("select public.rename_product_category($1, 'Rame cotto') as v", [subRame]);
+    return [r1 && r2 && r3 === false && (await audits("categoria.rinominata", subRame)) === 1];
+  });
+  await safe("categorie: nome duplicato tra fratelli rifiutato; stesso nome in un'altra categoria ammesso", async () => {
+    await as("admin");
+    const dupTop = await fails("select public.rename_product_category($1, 'ver19 raccordi')", [catT]);
+    const dupSub = await fails("select public.rename_product_category($1, 'pvc')", [subRame]);
+    const other = await fails("select public.rename_product_category($1, 'Rame cotto')", [subR]);
+    return [code(dupTop) === "EC_DATI" && code(dupSub) === "EC_DATI" && other === null, `${dupTop} | ${dupSub} | ${other}`];
+  });
+  await safe("disattiva una categoria usata da un articolo: cascata sulle sottocategorie, audit con l'elenco, articolo invariato", async () => {
+    await su();
+    await db.query("update products set category_id = $1, subcategory_id = $2 where id = $3", [catT, subPvc, productCem]);
+    await as("admin");
+    const changed = await val<boolean>("select public.set_product_category_active($1, false) as v", [catT]);
+    await su();
+    const st = (await db.query<{ active: boolean }>("select active from product_categories where id = any($1::uuid[])", [[catT, subRame, subPvc]])).rows;
+    const children = await val<string[]>("select details->'children' as v from audit_logs where action = 'categoria.disattivata' and entity_id = $1", [catT]);
+    const p = await one<{ c: string; s: string }>("select category_id::text c, subcategory_id::text s from products where id = $1", [productCem]);
+    return [changed && st.every((r) => !r.active) && JSON.stringify(children) === JSON.stringify(["PVC", "Rame cotto"]) && p!.c === catT && p!.s === subPvc, JSON.stringify({ children, p })];
+  });
+  await safe("categorie: riattivare il padre non riattiva le figlie; figlia a padre disattivo rifiutata", async () => {
+    await as("admin");
+    await db.query("select public.set_product_category_active($1, false)", [catR]);
+    const child = await fails("select public.set_product_category_active($1, true)", [subR]);
+    const p = await val<boolean>("select public.set_product_category_active($1, true) as v", [catT]);
+    await su();
+    const kids = (await db.query<{ active: boolean }>("select active from product_categories where parent_id = $1", [catT])).rows;
+    await db.query("update products set category_id = null, subcategory_id = null where id = $1", [productCem]);
+    return [code(child) === "EC_STATO" && p && kids.every((k) => !k.active), child ?? ""];
+  });
+  await safe("categorie: nessuna cancellazione né modifica diretta via API", async () => {
+    await as("admin");
+    const r = [await fails("delete from product_categories where id = $1", [catR]), await fails("update product_categories set name = 'x' where id = $1", [catR])];
+    await su();
+    return [r.every((e) => e !== null), r.join(" | ")];
+  });
+
+  await safe("nessun movimento creato, modificato o cancellato dalle funzioni 0019", async () => [(await ledger()) === ledger0, `${ledger0} → ${await ledger()}`]);
+  await su();
 }
 
 async function submitCount(db: Db, report: string) {

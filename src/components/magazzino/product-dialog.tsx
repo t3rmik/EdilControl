@@ -13,7 +13,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Field } from "@/components/shared/form-field";
 import { PRODUCT_CATEGORY, PRODUCT_LEGACY_LOCATION_LABEL, UNIT } from "@/config/labels";
 import { CascadeSelect } from "@/components/shared/cascade-select";
-import { createProductCategory, mainCategories, subcategoriesOf } from "@/features/inventory/categories";
+import { createProductCategory, findCategory, mainCategories, subcategoriesOf } from "@/features/inventory/categories";
 import { locationsOf, productLocationLevels } from "@/features/inventory/locations";
 import { createLocation, setProductLocation } from "@/features/inventory/warehouses";
 import { isPermanentWarehouse } from "@/lib/domain/inventory";
@@ -60,6 +60,16 @@ function toInput(p?: Product): ProductInput {
   };
 }
 
+/**
+ * Voci proposte nel menu più quella già assegnata, se nel frattempo è stata disattivata (Impostazioni › Magazzino):
+ * resta leggibile e salvabile così com'è, ma non si propone per altre scelte.
+ */
+function withCurrent<T extends { id: ID; name: string; active: boolean }>(options: T[], all: T[], current: ID | null): { id: ID; name: string }[] {
+  const cur = current ? all.find((x) => x.id === current) : undefined;
+  if (!cur || cur.active || options.some((o) => o.id === cur.id)) return options;
+  return [...options, { id: cur.id, name: `${cur.name} (disattivata)` }];
+}
+
 /** Ubicazione scelta per magazzino: primo livello e (facoltativo) secondo livello. */
 type LocationChoice = { location: ID | null; sublocation: ID | null };
 
@@ -92,6 +102,11 @@ export function ProductDialog({ product, trigger, redirectOnCreate = true }: { p
   const subcategoryId = useWatch({ control, name: "subcategoryId" }) ?? null;
 
   const newCategory = async (parentId: ID | null, name: string) => {
+    const existing = findCategory(db, parentId, name);
+    if (existing && !existing.active) {
+      toast.error(`«${existing.name}» esiste già ma è disattivata: riattivala da Impostazioni › Magazzino.`);
+      return null;
+    }
     const res = await runAsync(createProductCategory, { parentId, name }, { success: parentId ? `Sottocategoria «${name}» pronta` : `Categoria «${name}» pronta` });
     return res.ok ? res.value : null;
   };
@@ -163,7 +178,7 @@ export function ProductDialog({ product, trigger, redirectOnCreate = true }: { p
               first={{
                 label: "Categoria",
                 value: categoryId,
-                options: mainCategories(db),
+                options: withCurrent(mainCategories(db), db.productCategories, categoryId),
                 onChange: (id) => {
                   form.setValue("categoryId", id, { shouldDirty: true });
                   form.setValue("subcategoryId", null, { shouldDirty: true });
@@ -176,7 +191,7 @@ export function ProductDialog({ product, trigger, redirectOnCreate = true }: { p
               second={{
                 label: "Sottocategoria",
                 value: subcategoryId,
-                options: subcategoriesOf(db, categoryId),
+                options: withCurrent(subcategoriesOf(db, categoryId), db.productCategories, subcategoryId),
                 onChange: (id) => form.setValue("subcategoryId", id, { shouldDirty: true }),
                 onCreate: categoryId ? (name) => newCategory(categoryId, name) : undefined,
                 emptyLabel: "Nessuna",
@@ -251,7 +266,7 @@ export function ProductDialog({ product, trigger, redirectOnCreate = true }: { p
                       first={{
                         label: "Ubicazione",
                         value: choice.location,
-                        options: locationsOf(db, w.id, null),
+                        options: withCurrent(locationsOf(db, w.id, null), db.locations, choice.location),
                         onChange: (id) => set({ location: id, sublocation: null }),
                         onCreate: (name) => newLocation(w.id, null, name),
                         emptyLabel: "Nessuna",
@@ -261,7 +276,7 @@ export function ProductDialog({ product, trigger, redirectOnCreate = true }: { p
                       second={{
                         label: "Sotto-ubicazione",
                         value: choice.sublocation,
-                        options: choice.location ? locationsOf(db, w.id, choice.location) : [],
+                        options: choice.location ? withCurrent(locationsOf(db, w.id, choice.location), db.locations, choice.sublocation) : [],
                         onChange: (id) => set({ ...choice, sublocation: id }),
                         onCreate: choice.location ? (name) => newLocation(w.id, choice.location, name) : undefined,
                         emptyLabel: "Nessuna",
