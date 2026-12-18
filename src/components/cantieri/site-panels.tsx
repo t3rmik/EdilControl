@@ -19,6 +19,7 @@ import { ConsumptionDialog } from "@/components/quick-actions/consumption-dialog
 import { IssueDialog } from "@/components/quick-actions/issue-dialog";
 import { IssueResolveDialog } from "./issue-resolve-dialog";
 import { SiteTimeline } from "./site-timeline";
+import { SiteSchedule } from "./site-schedule";
 import { useCurrentUser, useDb, usePermission } from "@/store/hooks";
 import {
   ACTIVITY_STATUS,
@@ -255,86 +256,6 @@ export function OverviewPanel({ site, now }: { site: Site; now: Date }) {
 // B. Attività (con cronoprogramma)
 // ---------------------------------------------------------------------------
 
-const BAR_BY_STATUS: Record<Activity["status"], string> = {
-  da_iniziare: "bg-neutral-ink/35",
-  in_corso: "bg-navy-2",
-  bloccata: "bg-danger",
-  completata: "bg-success",
-};
-
-/**
- * Cronoprogramma: da tablet etichetta a sinistra e barra a destra; su smartphone etichetta sopra e
- * barra a tutta larghezza (niente scorrimento orizzontale). La linea ambra indica oggi.
- */
-function ActivityGantt({ activities, now }: { activities: Activity[]; now: Date }) {
-  if (activities.length === 0) return null;
-  const start = activities.reduce((m, a) => (a.startDate < m ? a.startDate : m), activities[0].startDate);
-  const end = activities.reduce((m, a) => (a.dueDate > m ? a.dueDate : m), activities[0].dueDate);
-  const span = Math.max(1, daysBetween(start, end) + 1);
-  const todayPct = (daysBetween(start, now) / span) * 100;
-  const showToday = todayPct >= 0 && todayPct <= 100;
-  const pos = (from: string, to: string) => {
-    const left = (daysBetween(start, from) / span) * 100;
-    const width = Math.max(1.5, ((daysBetween(from, to) + 1) / span) * 100);
-    return { left: `${left}%`, width: `${Math.min(width, 100 - left)}%` };
-  };
-
-  return (
-    <div>
-      <div className="mb-2 flex justify-between text-xs text-muted-foreground tabular md:pl-[calc(34%+0.5rem)]">
-        <span>{formatDate(start)}</span>
-        <span>{formatDate(end)}</span>
-      </div>
-      <ul className="space-y-3 md:space-y-1.5">
-        {activities.map((a) => {
-          const overdue = a.status !== "completata" && isPastDate(a.dueDate, now);
-          return (
-            <li key={a.id} className="md:flex md:items-center md:gap-2">
-              <div className="mb-1 flex min-w-0 items-baseline justify-between gap-2 md:mb-0 md:block md:w-[34%] md:shrink-0 md:pr-2">
-                <p className="min-w-0 truncate text-xs font-medium text-foreground">{a.title}</p>
-                <p className="shrink-0 truncate text-xs text-muted-foreground tabular">
-                  {formatDate(a.startDate, "dd/MM")} – {formatDate(a.dueDate, "dd/MM")}
-                  {overdue && <span className="font-medium text-danger"> · in ritardo</span>}
-                </p>
-              </div>
-              <div className="relative h-5 rounded-sm bg-muted/60 md:flex-1">
-                <div
-                  className={cn("absolute inset-y-0 overflow-hidden rounded-sm", overdue && "ring-2 ring-danger ring-offset-1")}
-                  style={pos(a.startDate, a.dueDate)}
-                  title={`${a.title}: ${ACTIVITY_STATUS[a.status].label}, ${a.progress}%`}
-                >
-                  <div className={cn("h-full opacity-35", BAR_BY_STATUS[a.status])} />
-                  <div className={cn("absolute inset-y-0 left-0", BAR_BY_STATUS[a.status])} style={{ width: `${a.progress}%` }} />
-                </div>
-                {showToday && <span className="pointer-events-none absolute -inset-y-0.5 z-10 w-px bg-amber" style={{ left: `${todayPct}%` }} aria-hidden />}
-              </div>
-            </li>
-          );
-        })}
-      </ul>
-      <div className="mt-4 flex flex-wrap gap-x-3 gap-y-1.5 text-xs text-muted-foreground md:pl-[calc(34%+0.5rem)]">
-        {(Object.keys(BAR_BY_STATUS) as Activity["status"][]).map((s) => (
-          <span key={s} className="flex items-center gap-1">
-            <span className={cn("size-2.5 rounded-sm", BAR_BY_STATUS[s])} aria-hidden />
-            {ACTIVITY_STATUS[s].label}
-          </span>
-        ))}
-        <span className="flex items-center gap-1">
-          <span className="size-2.5 rounded-sm ring-2 ring-danger" aria-hidden />
-          In ritardo
-        </span>
-        {showToday && (
-          <span className="flex items-center gap-1">
-            <span className="h-3 w-px bg-amber" aria-hidden />
-            Oggi
-          </span>
-        )}
-        <span>Parte piena: avanzamento</span>
-      </div>
-    </div>
-  );
-}
-
 export function ActivitiesPanel({ site, now }: { site: Site; now: Date }) {
   const db = useDb();
   const can = usePermission();
@@ -386,7 +307,7 @@ export function ActivitiesPanel({ site, now }: { site: Site; now: Date }) {
     <div className="flex min-w-0 flex-col gap-4">
       <SectionCard
         title="Cronoprogramma"
-        description="Durata pianificata di ogni attività rispetto a oggi."
+        description="Durata pianificata di ogni attività, con filtri e zoom."
         action={
           can("activities.manage") && (
             <ActivityFormDialog
@@ -400,7 +321,7 @@ export function ActivitiesPanel({ site, now }: { site: Site; now: Date }) {
           )
         }
       >
-        {activities.length === 0 ? <EmptyState compact title="Nessuna attività pianificata" /> : <ActivityGantt activities={activities} now={now} />}
+        {activities.length === 0 ? <EmptyState compact title="Nessuna attività pianificata" /> : <SiteSchedule activities={activities} now={now} />}
       </SectionCard>
       <DataTable
         rows={activities}
